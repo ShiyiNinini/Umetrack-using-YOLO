@@ -40,6 +40,139 @@ Run evaluations using on `torch_data`
 python run_inference_torch_data.py
 ```
 
+## Realtime RealSense preview
+
+The realtime stereo adapter is in `run_realtime_stereo.py`. It imports the
+RealSense Python module as `pyrealsense2`.
+
+On Windows, the PyPI wheel is usually enough:
+
+```bash
+# Windows
+pip install pyrealsense2
+```
+
+On macOS, especially with the Intel RealSense T265, `pyrealsense2-macosx` may
+install successfully but still enumerate zero devices. The recommended macOS
+path is to build librealsense locally with Python bindings.
+
+We have verified `librealsense` `v2.53.1` with Intel RealSense T265. Clone that
+version first:
+
+```bash
+git clone --branch v2.53.1 https://github.com/IntelRealSense/librealsense.git ~/librealsense
+```
+
+Build the Python 3.9 bindings for the `umetrack` conda environment:
+
+```bash
+conda activate umetrack
+
+cmake -S ~/librealsense \
+  -B ~/librealsense/build-py39 \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DBUILD_PYTHON_BINDINGS=ON \
+  -DPYTHON_EXECUTABLE="$(which python)" \
+  -DBUILD_EXAMPLES=OFF \
+  -DBUILD_GRAPHICAL_EXAMPLES=OFF \
+  -DBUILD_TOOLS=OFF \
+  -DBUILD_WITH_OPENMP=OFF
+
+cmake --build ~/librealsense/build-py39 --target pyrealsense2 pybackend2 -j 4
+```
+
+If CMake stops at the bundled `pybind11` minimum-version policy, update
+`~/librealsense/third-party/pybind11/CMakeLists.txt` so its
+`cmake_minimum_required` line uses `VERSION 3.5`, then run the two CMake
+commands again.
+
+Confirm the Python binding files exist:
+
+```bash
+ls ~/librealsense/build-py39/wrappers/python
+```
+
+You should see files similar to:
+
+```text
+pyrealsense2.cpython-39-darwin.so
+pybackend2.cpython-39-darwin.so
+```
+
+The script automatically tries these local binding paths:
+
+```text
+~/librealsense/build-py39/wrappers/python
+~/librealsense/build/wrappers/python
+```
+
+You can also set an explicit path if your build directory is different:
+
+```bash
+export REALSENSE_PYTHON_PATH=/path/to/librealsense/build-py39/wrappers/python
+```
+
+Check that Python can import the locally built binding:
+
+```bash
+PYTHONPATH=~/librealsense/build-py39/wrappers/python \
+python -c "import pyrealsense2 as rs; print(rs.__version__)"
+```
+
+For Intel RealSense T265, the adapter reads the two fisheye streams at
+`848x800@30` and shows them side by side:
+
+```bash
+python run_realtime_stereo.py \
+  --source realsense \
+  --realsense-stream infrared \
+  --preview-only
+```
+
+Press `q` or `Esc` to close the preview window.
+
+### Realtime UmeTrack landmarks
+
+The realtime adapter reads T265 factory intrinsics and left-to-right
+extrinsics directly from the active fisheye stream profiles. The T265
+`KANNALA_BRANDT4` projection is preserved rather than treating its four
+coefficients as UmeTrack `FishEye62` coefficients.
+
+Install MediaPipe in the same Python 3.9 environment used by UmeTrack:
+
+```bash
+conda run -n umetrack pip install "mediapipe>=0.10.14"
+conda run -n umetrack python ../mediapipe_hand_landmarker/download_model.py
+```
+
+Run automatic single-hand initialization and realtime UmeTrack inference:
+
+```bash
+MPLCONFIGDIR=/tmp/umetrack-mpl \
+XDG_CACHE_HOME=/tmp/umetrack-cache \
+conda run -n umetrack python run_realtime_stereo.py \
+  --source realsense \
+  --realsense-stream infrared \
+  --bootstrap mediapipe \
+  --mediapipe-model ../mediapipe_hand_landmarker/models/hand_landmarker.task \
+  --hand auto \
+  --preview
+```
+
+Add `--json-output` to write one JSON record per processed frame. Each tracked
+hand contains UmeTrack joint angles, wrist transform, view count, and 21 3D
+landmarks in millimetres. MediaPipe is used only to find/relocalize the hand;
+the displayed and exported pose comes from UmeTrack.
+
+The first version tracks one hand. Both fisheye cameras must see the hand for
+the stereo bootstrap. Keep cables and mounts out of both circular images and
+place the hand roughly 100–1000 mm from the camera. The overlay reports
+`DETECTING` until stereo initialization succeeds, then switches to `TRACKING`.
+
+On macOS, camera and MediaPipe Metal access may be unavailable from sandboxed
+shells even when USB enumeration works. Run the command from Terminal if a
+sandbox reports zero devices or cannot create a Metal graphics service.
+
 
 
 ## Results
@@ -111,4 +244,3 @@ Ours results are compared to [[Han et al. 2020]](https://research.facebook.com/p
 
 ## License
 UmeTrack is licensed under the Creative Commons Attribution-NonCommerial 4.0 International License, as found in the LICENSE file.
-
