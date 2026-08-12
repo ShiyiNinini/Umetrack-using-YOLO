@@ -8,7 +8,11 @@ import numpy as np
 
 import lib.realtime.geometry as stereo_geometry
 import lib.realtime.obb_crop as obb_crop
-from lib.realtime.yolo_state import HandLifecycle, WatchdogMeasurement, bbox_iou
+from lib.realtime.yolo_state import (
+    HandLifecycle, WatchdogMeasurement, YoloTrackingCoordinator, axis_aligned_bbox,
+    bbox_iou, evaluate_watchdog, normalized_center_distance,
+    projection_outside_ratio, wrist_jump,
+)
 from lib.realtime.yolo_obb import (
     EXPECTED_NAMES,
     ObbDetection,
@@ -79,6 +83,47 @@ class YoloObbPipelineTests(unittest.TestCase):
         with self.assertRaises((AttributeError, TypeError)):
             measurement.valid = False
         self.assertEqual(HandLifecycle.TRACKING.value, "tracking")
+
+    def test_watchdog_schedule_and_independent_recovery(self):
+        c = YoloTrackingCoordinator()
+        self.assertTrue(all(c.should_detect(i, ()) for i in range(4)))
+        self.assertEqual([i for i in range(31) if c.should_detect(i, (0,))], [0, 10, 20, 30])
+        self.assertEqual([i for i in range(61) if c.should_detect(i, (0, 1))], [0, 30, 60])
+        c.mark_tracked(0); c.mark_tracked(1)
+        self.assertEqual([c.observe(0, False), c.observe(0, False), c.observe(0, False)], [set(), set(), {0}])
+        self.assertEqual(c.get_state(0), HandLifecycle.RECOVERING)
+        self.assertEqual(c.get_state(1), HandLifecycle.TRACKING)
+        self.assertTrue(c.should_detect(1, (1,)))
+        c.observe(0, True)
+        self.assertEqual(c.get_state(0), HandLifecycle.TRACKING)
+
+    def test_watchdog_pure_metrics_and_boundaries(self):
+        points = np.array([[1., 2.], [5., 2.], [5., 6.], [1., 6.]])
+        self.assertEqual(axis_aligned_bbox(points), (1., 2., 5., 6.))
+        self.assertEqual(bbox_iou((0, 0, 2, 2), (0, 0, 2, 2)), 1.0)
+        self.assertEqual(bbox_iou((0, 0, 1, 1), (2, 2, 3, 3)), 0.0)
+        self.assertEqual(bbox_iou((0, 0, 0, 0), (0, 0, 0, 0)), 0.0)
+        self.assertAlmostEqual(normalized_center_distance((0, 0, 2, 2), (1, 1, 3, 3)), 0.5)
+        self.assertEqual(projection_outside_ratio(np.array([[-1., 1.], [1., 1.]]), (4, 4)), .5)
+        self.assertEqual(wrist_jump((0, 0, 0), (3, 4, 0)), 5.0)
+
+    def test_watchdog_evaluation_requires_stereo_and_threshold_priority(self):
+        p = {0: np.array([[0., 0.], [10., 0.], [10., 10.], [0., 10.]]),
+             1: np.array([[0., 0.], [10., 0.], [10., 10.], [0., 10.]])}
+        o = {0: (0, 0, 10, 10), 1: (0, 0, 10, 10)}
+        self.assertTrue(evaluate_watchdog(p, o, image_size=(20, 20)).valid)
+        self.assertFalse(evaluate_watchdog({0: p[0]}, {0: o[0]}).valid)
+        bad = dict(o); bad[0] = (20, 20, 30, 30)
+        self.assertEqual(evaluate_watchdog(p, bad).reason, "iou_below_threshold")
+
+    def test_watchdog_rejects_malformed_inputs_and_hand_confidence_is_irrelevant(self):
+        with self.assertRaises(ValueError): YoloTrackingCoordinator(search_interval=0)
+        c = YoloTrackingCoordinator()
+        with self.assertRaises(ValueError): c.should_detect(-1, ())
+        with self.assertRaises(ValueError): c.get_state(2)
+        with self.assertRaises(ValueError): axis_aligned_bbox([[1, 2, 3]])
+        with self.assertRaises(ValueError): bbox_iou((2, 2, 1, 1), (0, 0, 1, 1))
+        with self.assertRaises(ValueError): evaluate_watchdog({0: [[0, 0]]}, {0: (0, 0, 1, 1)})
     def _source_camera(self):
         transform = np.eye(4, dtype=np.float64)
         transform[:3, 3] = (17.0, -4.0, 9.0)

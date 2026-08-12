@@ -30,7 +30,7 @@ def _array(value: Any, *, ndim: int | None = None, name: str = "value") -> np.nd
 
 def axis_aligned_bbox(projected_visible_points: Any) -> tuple[float, float, float, float]:
     points = _array(projected_visible_points, ndim=2, name="projected_visible_points")
-    if points.shape[1] != 2:
+    if points.shape[1] != 2 or points.shape[0] < 2:
         raise ValueError("projected_visible_points must have shape (N, 2)")
     return (float(points[:, 0].min()), float(points[:, 1].min()),
             float(points[:, 0].max()), float(points[:, 1].max()))
@@ -137,6 +137,17 @@ class WatchdogMeasurement:
     def center_distance(self) -> float | None:
         return self.normalized_center_distance
 
+    @property
+    def matching_view_count(self) -> int:
+        return self.matching_views
+
+    @property
+    def projected_iou(self) -> float | None:
+        return self.min_projected_iou
+
+    def to_json(self) -> dict[str, Any]:
+        return self.to_jsonable()
+
 
 def evaluate_watchdog(projected_points_by_view: Mapping[Any, Any], yolo_obbs_by_view: Mapping[Any, Any],
                       *, image_size: Sequence[float] | None = None, previous_wrist_mm: Any = None,
@@ -147,6 +158,12 @@ def evaluate_watchdog(projected_points_by_view: Mapping[Any, Any], yolo_obbs_by_
         raise ValueError("view observations must be mappings")
     matching = sorted(set(projected_points_by_view) & set(yolo_obbs_by_view), key=str)
     if len(matching) < 2:
+        for view in matching:
+            projected_input = projected_points_by_view[view]
+            if isinstance(projected_input, Mapping):
+                projected_input = projected_input.get("points", projected_input.get("projected"))
+            axis_aligned_bbox(projected_input)
+            _box(yolo_obbs_by_view[view], f"obb[{view}]")
         return WatchdogMeasurement(len(matching), None, None, None, None, False, "no_matching_views")
     ious, centers, outs = {}, {}, {}
     for view in matching:
@@ -195,7 +212,7 @@ class YoloTrackingCoordinator:
         hands = set(tracked_hands)
         if not hands <= {0, 1}: raise ValueError("tracked_hands must contain only 0 and 1")
         if not hands: return True
-        if any(self.states[h] in (HandLifecycle.RECOVERING, HandLifecycle.DETECTING) for h in hands): return True
+        if any(state in (HandLifecycle.RECOVERING, HandLifecycle.DETECTING) for state in self.states.values()): return True
         return frame_index % (self.search_interval if len(hands) == 1 else self.verify_interval) == 0
 
     def mark_tracked(self, hand_index: int) -> None:
