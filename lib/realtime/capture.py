@@ -92,6 +92,84 @@ class OpenCVStereoCapture:
             )
 
 
+class StereoVideoCapture:
+    def __init__(
+        self, left_video, right_video, strict_frame_count: bool = True
+    ) -> None:
+        self._left = cv2.VideoCapture(str(left_video))
+        self._right = cv2.VideoCapture(str(right_video))
+        left_open = self._left.isOpened()
+        right_open = self._right.isOpened()
+        if not left_open or not right_open:
+            failed_side = "left" if not left_open else "right"
+            failed_path = left_video if failed_side == "left" else right_video
+            self.close()
+            raise RuntimeError(
+                f"Could not open {failed_side} video {failed_path}. "
+                "Verify that the file exists and OpenCV supports its codec."
+            )
+
+        left_width = self._left.get(cv2.CAP_PROP_FRAME_WIDTH)
+        right_width = self._right.get(cv2.CAP_PROP_FRAME_WIDTH)
+        left_height = self._left.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        right_height = self._right.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        if (left_width, left_height) != (right_width, right_height):
+            self.close()
+            raise ValueError(
+                "Stereo video dimensions must match: "
+                f"left={int(left_width)}x{int(left_height)}, "
+                f"right={int(right_width)}x{int(right_height)}"
+            )
+
+        left_fps = self._left.get(cv2.CAP_PROP_FPS)
+        right_fps = self._right.get(cv2.CAP_PROP_FPS)
+        if (
+            left_fps <= 0
+            or right_fps <= 0
+            or abs(left_fps - right_fps) > 1e-3
+        ):
+            self.close()
+            raise ValueError(
+                "Stereo video FPS must be positive and match: "
+                f"left={left_fps}, right={right_fps}"
+            )
+        self._fps = left_fps
+
+        left_count = self._left.get(cv2.CAP_PROP_FRAME_COUNT)
+        right_count = self._right.get(cv2.CAP_PROP_FRAME_COUNT)
+        if strict_frame_count and left_count != right_count:
+            self.close()
+            raise ValueError(
+                "Stereo video frame counts must match: "
+                f"left={left_count}, right={right_count}"
+            )
+
+    def close(self) -> None:
+        self._left.release()
+        self._right.release()
+
+    def frames(self) -> Iterator[StereoFrame]:
+        frame_index = 0
+        while True:
+            left_ok, left_image = self._left.read()
+            right_ok, right_image = self._right.read()
+            if not left_ok and not right_ok:
+                return
+            if left_ok != right_ok:
+                raise RuntimeError(
+                    "Synchronized stereo videos ended at different times "
+                    f"at frame {frame_index}"
+                )
+            timestamp = frame_index / self._fps
+            yield StereoFrame(
+                left=to_gray(left_image),
+                right=to_gray(right_image),
+                left_time=timestamp,
+                right_time=timestamp,
+            )
+            frame_index += 1
+
+
 class OpenCVSingleCapture:
     def __init__(
         self,
