@@ -1,9 +1,14 @@
+import sys
+import types
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from lib.realtime.yolo_obb import (
     EXPECTED_NAMES,
+    ObbDetection,
     YoloObbDetector,
     detections_from_result,
     validate_obb_model,
@@ -51,6 +56,9 @@ class FakeModel:
 
 
 class YoloObbPipelineTests(unittest.TestCase):
+    def test_expected_names_are_the_exact_stereo_hand_contract(self):
+        self.assertEqual(EXPECTED_NAMES, {0: "left_hand", 1: "right_hand"})
+
     def test_parses_native_corners_and_class_is_soft_hand_hint(self):
         result = FakeResult(
             FakeObb([[[10, 20], [30, 20], [30, 40], [10, 40]]], [1], [0.8])
@@ -70,6 +78,18 @@ class YoloObbPipelineTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(detection.center, np.array([20.0, 30.0]))
         self.assertAlmostEqual(detection.diagonal, np.hypot(20.0, 20.0))
+
+    def test_detection_is_frozen_with_readonly_float64_geometry(self):
+        detection = ObbDetection(0, 1, 1, 0.75, [[0, 0], [4, 0], [4, 3], [0, 3]])
+
+        self.assertEqual(detection.corners.shape, (4, 2))
+        self.assertEqual(detection.corners.dtype, np.float64)
+        self.assertEqual(detection.center.dtype, np.float64)
+        self.assertIsInstance(detection.diagonal, np.float64)
+        with self.assertRaises(AttributeError):
+            detection.class_id = 0
+        with self.assertRaises(ValueError):
+            detection.corners[0, 0] = 8
 
     def test_returns_empty_when_result_has_no_obb(self):
         self.assertEqual(detections_from_result(FakeResult(None), 1, 0.25), [])
@@ -104,6 +124,34 @@ class YoloObbPipelineTests(unittest.TestCase):
 
         self.assertEqual([item.class_id for item in detections], [0])
 
+    def test_filters_fractional_and_nonfinite_class_values_before_conversion(self):
+        corners = [
+            [[0, 0], [4, 0], [4, 4], [0, 4]],
+            [[10, 0], [14, 0], [14, 4], [10, 4]],
+            [[20, 0], [24, 0], [24, 4], [20, 4]],
+            [[30, 0], [34, 0], [34, 4], [30, 4]],
+        ]
+        result = FakeResult(FakeObb(corners, [0.5, np.nan, np.inf, 1.0], [0.9] * 4))
+
+        detections = detections_from_result(result, 0, 0.25)
+
+        self.assertEqual([item.class_id for item in detections], [1])
+
+    def test_filters_boolean_class_values_as_nonclass_labels(self):
+        result = FakeResult(
+            FakeObb([[[0, 0], [4, 0], [4, 4], [0, 4]]], [True], [0.9])
+        )
+
+        self.assertEqual(detections_from_result(result, 0, 0.25), [])
+
+    def test_rejects_nonnumeric_class_tensor(self):
+        result = FakeResult(
+            FakeObb([[[0, 0], [4, 0], [4, 4], [0, 4]]], ["left"], [0.9])
+        )
+
+        with self.assertRaisesRegex(ValueError, "class.*numeric"):
+            detections_from_result(result, 0, 0.25)
+
     def test_filters_nonfinite_degenerate_and_self_intersecting_corners(self):
         result = FakeResult(
             FakeObb(
@@ -126,11 +174,65 @@ class YoloObbPipelineTests(unittest.TestCase):
             np.array([[10, 0], [14, 0], [14, 4], [10, 4]], dtype=np.float64),
         )
 
+    def test_filters_duplicate_collinear_self_touching_and_overlapping_quadrilaterals(self):
+        result = FakeResult(
+            FakeObb(
+                [
+                    [[0, 0], [4, 0], [4, 0], [0, 4]],
+                    [[10, 0], [14, 0], [18, 0], [10, 4]],
+                    [[20, 0], [24, 0], [20, 0], [20, 4]],
+                    [[30, 0], [34, 0], [32, 0], [30, 4]],
+                    [[40, 0], [44, 0], [44, 4], [40, 4]],
+                    [[50, 4], [54, 4], [54, 0], [50, 0]],
+                ],
+                [0, 0, 0, 0, 1, 0],
+                [0.9] * 6,
+            )
+        )
+
+        detections = detections_from_result(result, 0, 0.25)
+
+        self.assertEqual(len(detections), 2)
+        np.testing.assert_array_equal(detections[0].corners, np.array([[40, 0], [44, 0], [44, 4], [40, 4]], dtype=np.float64))
+        np.testing.assert_array_equal(detections[1].corners, np.array([[50, 4], [54, 4], [54, 0], [50, 0]], dtype=np.float64))
+
+    def test_rejects_malformed_obb_shapes_and_inconsistent_counts(self):
+        cases = [
+            (np.zeros(8), np.array([0]), np.array([0.9])),
+            (np.zeros((1, 8)), np.array([0]), np.array([0.9])),
+            (np.zeros((1, 4, 3)), np.array([0]), np.array([0.9])),
+            (np.zeros((1, 4, 2)), np.array([0, 1]), np.array([0.9, 0.8])),
+        ]
+        for corners, classes, confidences in cases:
+            with self.subTest(shape=np.shape(corners), class_count=len(classes)):
+                with self.assertRaisesRegex(ValueError, "shape|counts"):
+                    detections_from_result(FakeResult(FakeObb(corners, classes, confidences)), 0, 0.25)
+
+    def test_accepts_empty_well_shaped_obb_arrays(self):
+        result = FakeResult(FakeObb(np.empty((0, 4, 2)), np.empty(0), np.empty(0)))
+        self.assertEqual(detections_from_result(result, 0, 0.25), [])
+
+    def test_parses_real_torch_tensors(self):
+        import torch
+
+        class TorchObb:
+            xyxyxyxy = torch.tensor([[[0, 0], [4, 0], [4, 4], [0, 4]]])
+            cls = torch.tensor([0.0])
+            conf = torch.tensor([0.9])
+
+        detections = detections_from_result(FakeResult(TorchObb()), 1, 0.25)
+        self.assertEqual(len(detections), 1)
+        self.assertEqual(detections[0].view_index, 1)
+
     def test_rejects_wrong_model_task_and_class_mapping(self):
         with self.assertRaisesRegex(ValueError, r"task.*detect"):
             validate_obb_model(FakeModel(task="detect"))
         with self.assertRaisesRegex(ValueError, r"names.*hand"):
             validate_obb_model(FakeModel(names={0: "hand"}))
+
+    def test_accepts_normalized_string_integer_model_names_and_returns_model(self):
+        model = FakeModel(names={"0": "left_hand", "1": "right_hand"})
+        self.assertIs(validate_obb_model(model), model)
 
     def test_detector_batches_two_images_once_with_exact_predict_arguments(self):
         results = [FakeResult(None), FakeResult(None)]
@@ -151,6 +253,14 @@ class YoloObbPipelineTests(unittest.TestCase):
             kwargs, {"imgsz": 512, "conf": 0.6, "device": "mps", "verbose": False},
         )
 
+    def test_detector_indexes_nonempty_results_by_view(self):
+        result = FakeResult(FakeObb([[[0, 0], [4, 0], [4, 4], [0, 4]]], [0], [0.9]))
+        detector = YoloObbDetector("ignored.pt", model=FakeModel(results=[result, result]))
+
+        detections = detector.detect([np.zeros((2, 2)), np.zeros((2, 2))])
+
+        self.assertEqual([view[0].view_index for view in detections], [0, 1])
+
     def test_detector_requires_exactly_two_inputs_and_results(self):
         detector = YoloObbDetector("ignored.pt", model=FakeModel(results=[FakeResult(None)]))
         image = np.zeros((2, 2), dtype=np.uint8)
@@ -161,14 +271,40 @@ class YoloObbPipelineTests(unittest.TestCase):
 
     def test_constructor_validates_confidence_and_imgsz(self):
         model = FakeModel()
-        for confidence in (-0.01, 1.01):
+        for confidence in (-0.01, 1.01, np.nan, np.inf, "bad", True):
             with self.subTest(confidence=confidence):
                 with self.assertRaisesRegex(ValueError, "confidence"):
                     YoloObbDetector("ignored.pt", confidence=confidence, model=model)
-        for imgsz in (0, -1):
+        for imgsz in (0, -1, 1.5, np.nan, np.inf, "bad", True):
             with self.subTest(imgsz=imgsz):
                 with self.assertRaisesRegex(ValueError, "imgsz"):
                     YoloObbDetector("ignored.pt", imgsz=imgsz, model=model)
+
+    def test_constructor_accepts_numeric_boundaries_and_stores_normalized_settings(self):
+        detector = YoloObbDetector(Path("model.pt"), confidence=1, imgsz=np.int64(640), device=7, model=FakeModel())
+        self.assertEqual(detector.confidence, 1.0)
+        self.assertEqual(detector.imgsz, 640)
+        self.assertEqual(detector.device, "7")
+        self.assertEqual(detector.model_path, "model.pt")
+
+    def test_injected_model_does_not_import_ultralytics(self):
+        with patch.dict(sys.modules, {"ultralytics": None}):
+            detector = YoloObbDetector("ignored.pt", model=FakeModel())
+        self.assertIsInstance(detector.model, FakeModel)
+
+    def test_noninjected_model_lazily_loads_yolo_from_ultralytics(self):
+        calls = []
+
+        def fake_yolo(path):
+            calls.append(path)
+            return FakeModel()
+
+        module = types.ModuleType("ultralytics")
+        module.YOLO = fake_yolo
+        with patch.dict(sys.modules, {"ultralytics": module}):
+            detector = YoloObbDetector("loaded.pt")
+        self.assertEqual(calls, ["loaded.pt"])
+        self.assertIsInstance(detector.model, FakeModel)
 
 
 if __name__ == "__main__":

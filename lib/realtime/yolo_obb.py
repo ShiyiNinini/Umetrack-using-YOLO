@@ -5,6 +5,7 @@ is a class-derived soft hint; it does not associate hands between views.
 """
 
 from dataclasses import dataclass
+import numbers
 
 import numpy as np
 
@@ -23,7 +24,16 @@ class ObbDetection:
     corners: np.ndarray
 
     def __post_init__(self):
-        corners = np.asarray(self.corners, dtype=np.float64).reshape(4, 2).copy()
+        raw_corners = np.asarray(self.corners)
+        if raw_corners.shape != (4, 2):
+            raise ValueError(
+                "ObbDetection corners must have shape (4, 2); "
+                f"received {raw_corners.shape}"
+            )
+        try:
+            corners = raw_corners.astype(np.float64, copy=True)
+        except (TypeError, ValueError) as error:
+            raise ValueError("ObbDetection corners must be numeric") from error
         corners.setflags(write=False)
         object.__setattr__(self, "corners", corners)
         object.__setattr__(self, "confidence", float(self.confidence))
@@ -78,25 +88,46 @@ def _shoelace_area(corners):
     return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
 
 
-def _orientation(a, b, c):
-    first = b - a
-    second = c - a
-    return float(first[0] * second[1] - first[1] * second[0])
-
-
-def _segments_intersect(a, b, c, d):
-    first = _orientation(a, b, c) * _orientation(a, b, d)
-    second = _orientation(c, d, a) * _orientation(c, d, b)
-    return first < 0.0 and second < 0.0
-
-
 def _is_valid_quadrilateral(corners):
-    return (
-        np.isfinite(corners).all()
-        and _shoelace_area(corners) > 1e-9
-        and not _segments_intersect(corners[0], corners[1], corners[2], corners[3])
-        and not _segments_intersect(corners[1], corners[2], corners[3], corners[0])
-    )
+    """Accept only a simple, strictly convex, nondegenerate quadrilateral."""
+    epsilon = 1e-9
+    if not np.isfinite(corners).all() or _shoelace_area(corners) <= epsilon:
+        return False
+    edges = np.roll(corners, -1, axis=0) - corners
+    if np.any(np.linalg.norm(edges, axis=1) <= epsilon):
+        return False
+    next_edges = np.roll(edges, -1, axis=0)
+    turns = edges[:, 0] * next_edges[:, 1] - edges[:, 1] * next_edges[:, 0]
+    return bool(np.all(turns > epsilon) or np.all(turns < -epsilon))
+
+
+def _normalise_detection_arrays(obb):
+    corners = _as_numpy(obb.xyxyxyxy)
+    classes = _as_numpy(obb.cls)
+    confidences = _as_numpy(obb.conf)
+    if corners.ndim != 3 or corners.shape[1:] != (4, 2):
+        raise ValueError(
+            "YOLO OBB xyxyxyxy must have shape (N, 4, 2); "
+            f"received {corners.shape}"
+        )
+    if classes.ndim != 1 or confidences.ndim != 1:
+        raise ValueError(
+            "YOLO OBB cls and conf must each have shape (N,); received "
+            f"cls={classes.shape}, conf={confidences.shape}"
+        )
+    if not (len(corners) == len(classes) == len(confidences)):
+        raise ValueError(
+            "YOLO OBB fields have inconsistent detection counts: "
+            f"corners={len(corners)}, cls={len(classes)}, conf={len(confidences)}"
+        )
+    raw_classes = classes
+    try:
+        corners = corners.astype(np.float64, copy=False)
+        classes = classes.astype(np.float64, copy=False)
+        confidences = confidences.astype(np.float64, copy=False)
+    except (TypeError, ValueError) as error:
+        raise ValueError("YOLO OBB corners, class, and confidence values must be numeric") from error
+    return corners, raw_classes, classes, confidences
 
 
 def detections_from_result(result, view_index, confidence):
@@ -104,18 +135,20 @@ def detections_from_result(result, view_index, confidence):
     if result.obb is None:
         return []
     obb = result.obb
-    corners = _as_numpy(obb.xyxyxyxy).reshape(-1, 4, 2).astype(np.float64)
-    classes = _as_numpy(obb.cls).reshape(-1)
-    confidences = _as_numpy(obb.conf).reshape(-1)
-    if not (len(corners) == len(classes) == len(confidences)):
-        raise ValueError("YOLO OBB fields have inconsistent detection counts")
+    corners, raw_classes, classes, confidences = _normalise_detection_arrays(obb)
 
     detections = []
-    for candidate_corners, candidate_class, candidate_confidence in zip(
-        corners, classes, confidences
+    for candidate_corners, raw_class, candidate_class, candidate_confidence in zip(
+        corners, raw_classes, classes, confidences
     ):
-        class_id = int(candidate_class)
         score = float(candidate_confidence)
+        if (
+            isinstance(raw_class, (bool, np.bool_))
+            or not np.isfinite(candidate_class)
+            or candidate_class != np.floor(candidate_class)
+        ):
+            continue
+        class_id = int(candidate_class)
         if (
             not np.isfinite(score)
             or score < confidence
@@ -137,18 +170,21 @@ def detections_from_result(result, view_index, confidence):
 
 class YoloObbDetector:
     def __init__(self, model_path, confidence=0.25, imgsz=640, device="cpu", model=None):
+        confidence = _finite_real(confidence, "confidence")
         if not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be in [0, 1]")
-        if imgsz <= 0:
-            raise ValueError("imgsz must be positive")
+        imgsz = _finite_real(imgsz, "imgsz")
+        if imgsz <= 0 or not imgsz.is_integer():
+            raise ValueError("imgsz must be a positive integral numeric value")
+        self.model_path = str(model_path)
         if model is None:
             from ultralytics import YOLO
 
-            model = YOLO(model_path)
+            model = YOLO(self.model_path)
         self.model = validate_obb_model(model)
-        self.confidence = float(confidence)
-        self.imgsz = imgsz
-        self.device = device
+        self.confidence = confidence
+        self.imgsz = int(imgsz)
+        self.device = str(device)
 
     def detect(self, images):
         if len(images) != 2:
@@ -166,3 +202,12 @@ class YoloObbDetector:
             detections_from_result(result, view_index, self.confidence)
             for view_index, result in enumerate(results)
         ]
+
+
+def _finite_real(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite numeric value")
+    number = float(value)
+    if not np.isfinite(number):
+        raise ValueError(f"{name} must be a finite numeric value")
+    return number
