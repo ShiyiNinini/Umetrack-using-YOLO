@@ -32,6 +32,63 @@ HAND_STYLES = {
 }
 
 
+def draw_obb(image: np.ndarray, corners: np.ndarray, color, label: str) -> np.ndarray:
+    """Draw a rotated four-corner OBB without modifying *image*."""
+    if not isinstance(image, np.ndarray) or image.ndim not in (2, 3):
+        raise ValueError("image must be a grayscale or BGR numpy array")
+    if image.ndim == 3 and (image.shape[2] != 3 or image.dtype != np.uint8):
+        raise ValueError("image must be uint8 BGR")
+    if image.ndim == 2 and image.dtype != np.uint8:
+        raise ValueError("image must be uint8 grayscale")
+    points = np.asarray(corners)
+    if points.shape != (4, 2) or not np.issubdtype(points.dtype, np.number) or not np.isfinite(points).all():
+        raise ValueError("corners must be finite numeric shape (4, 2)")
+    if not isinstance(color, (tuple, list)) or len(color) != 3 or any(
+        isinstance(c, (bool, np.bool_)) or not isinstance(c, (int, np.integer)) or not 0 <= int(c) <= 255
+        for c in color
+    ):
+        raise ValueError("color must be three integer BGR channels")
+    if not isinstance(label, str):
+        raise ValueError("label must be a string")
+    rendered = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    polygon = np.rint(points).astype(np.int32).reshape((-1, 1, 2))
+    cv2.polylines(rendered, [polygon], True, tuple(int(c) for c in color), 2, cv2.LINE_AA)
+    if label:
+        x, y = np.rint(points[0]).astype(int)
+        (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        x = int(np.clip(x + 5, 0, max(0, rendered.shape[1] - tw - 1)))
+        y = int(np.clip(y - 5, th + baseline, rendered.shape[0] - 1))
+        cv2.putText(rendered, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, tuple(int(c) for c in color), 1, cv2.LINE_AA)
+    return rendered
+
+
+def render_yolo_detections(rendered_views, detections_by_view, *, detection_frame=False,
+                           states=None, roi_sources=None):
+    """Overlay OBB detections on already-rendered stereo views on detector frames only."""
+    views = [v.copy() for v in rendered_views]
+    if not detection_frame:
+        return views
+    states, roi_sources = states or {}, roi_sources or {}
+    for view_idx, detections in (detections_by_view or {}).items():
+        if view_idx not in range(len(views)):
+            continue
+        for detection in detections or ():
+            corners = getattr(detection, "corners", detection.get("corners") if isinstance(detection, dict) else None)
+            hand = getattr(detection, "hand_index", getattr(detection, "hand_hint", detection.get("hand_index", detection.get("hand_hint", 0)) if isinstance(detection, dict) else 0))
+            confidence = getattr(detection, "confidence", detection.get("confidence") if isinstance(detection, dict) else None)
+            if corners is None or confidence is None:
+                continue
+            style = HAND_STYLES.get(int(hand), HAND_STYLES[0])
+            state = states.get(int(hand), "")
+            source = roi_sources.get(int(hand), "yolo")
+            label = f"{style.label} OBB {float(confidence):.2f} {state} ROI:{source}".strip()
+            views[view_idx] = draw_obb(views[view_idx], corners, style.color, label)
+    return views
+
+
+draw_yolo_detections = render_yolo_detections
+
+
 def project_landmarks(
     camera: CameraModel, landmarks_world: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray]:

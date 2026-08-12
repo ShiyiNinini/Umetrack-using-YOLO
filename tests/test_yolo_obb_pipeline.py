@@ -23,6 +23,8 @@ from lib.realtime.yolo_obb import (
 from lib.common.camera import PinholePlaneCameraModel
 from lib.realtime.calibration import FactoryIntrinsics, KannalaBrandt4CameraModel
 from lib.realtime.obb_crop import crop_camera_from_obb, sample_obb_boundary
+from lib.realtime.overlay import draw_obb
+from lib.realtime.yolo_diagnostics import HandDiagnostics, FrameDiagnostics, dumps_frame_record
 from lib.tracker.tracker import InputFrame, ViewData
 from lib.tracker.tracking_result import SingleHandPose
 from lib.tracker.tracker import _warp_image
@@ -69,6 +71,30 @@ class FakeModel:
 
 
 class YoloObbPipelineTests(unittest.TestCase):
+    def test_draw_obb_rotated_polygon_is_immutable_and_validates_inputs(self):
+        image = np.zeros((100, 100), dtype=np.uint8)
+        corners = np.array([[10, 30], [40, 10], [70, 40], [40, 60]], dtype=float)
+        rendered = draw_obb(image, corners, (0, 255, 0), "L/0")
+        self.assertEqual(rendered.shape, (100, 100, 3))
+        self.assertEqual(int(image.sum()), 0)
+        self.assertGreater(int(rendered.sum()), 0)
+        with self.assertRaises(ValueError): draw_obb(image, corners[:3], (0, 255, 0), "x")
+        with self.assertRaises(ValueError): draw_obb(image, np.full((4, 2), np.nan), (0, 255, 0), "x")
+        with self.assertRaises(ValueError): draw_obb(image, corners, (0, 1), "x")
+
+    def test_yolo_frame_diagnostics_has_stable_two_hand_json_schema(self):
+        record = FrameDiagnostics(3, timestamp=1.5, timestamp_delta_ms=20.0, yolo_ran=True,
+                                  timings={"yolo_ms": np.float64(2.0)},
+                                  hands={0: HandDiagnostics(state="tracking", roi_source="yolo",
+                                      landmarks_3d=np.zeros((21, 3)), valid=True, reason="ok")})
+        payload = record.to_jsonable()
+        self.assertEqual(set(payload["hands"]), {"0", "1"})
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertIn("raw", payload["hands"]["0"])
+        self.assertEqual(payload["hands"]["0"]["decision"]["valid"], True)
+        self.assertIsNone(payload["hands"]["1"]["landmarks_3d"])
+        self.assertIsNot(payload["hands"]["0"]["raw"], record.hands[0].raw_observations)
+        dumps_frame_record(record)
     def test_watchdog_measurement_deep_copies_nested_json_and_validates_contract(self):
         per_view = {0: 0.5}
         measurement = WatchdogMeasurement(1, 0.5, 0.1, 2, 0.0, True, "ok", per_view, {0: 0.0})
