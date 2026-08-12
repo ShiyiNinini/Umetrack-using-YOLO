@@ -23,7 +23,7 @@ from lib.realtime.yolo_obb import (
 from lib.common.camera import PinholePlaneCameraModel
 from lib.realtime.calibration import FactoryIntrinsics, KannalaBrandt4CameraModel
 from lib.realtime.obb_crop import crop_camera_from_obb, sample_obb_boundary
-from lib.realtime.overlay import draw_obb
+from lib.realtime.overlay import draw_obb, render_yolo_detections
 from lib.realtime.yolo_diagnostics import HandDiagnostics, FrameDiagnostics, dumps_frame_record
 from lib.tracker.tracker import InputFrame, ViewData
 from lib.tracker.tracking_result import SingleHandPose
@@ -71,6 +71,19 @@ class FakeModel:
 
 
 class YoloObbPipelineTests(unittest.TestCase):
+    def test_render_yolo_detections_accepts_detector_two_view_sequence(self):
+        views = [np.zeros((40, 40, 3), dtype=np.uint8) for _ in range(2)]
+        detection = ObbDetection(0, 0, 0, 0.9, np.array([[5, 5], [15, 5], [15, 15], [5, 15]], dtype=float))
+        rendered = render_yolo_detections(views, [[detection], []], detection_frame=True)
+        self.assertGreater(int(rendered[0].sum()), 0)
+        self.assertEqual(int(rendered[1].sum()), 0)
+
+    def test_render_yolo_detections_rejects_malformed_view_container_or_detection(self):
+        views = [np.zeros((40, 40, 3), dtype=np.uint8) for _ in range(2)]
+        with self.assertRaises(ValueError): render_yolo_detections(views, [[[]]], detection_frame=True)
+        with self.assertRaises(ValueError): render_yolo_detections(views, {2: []}, detection_frame=True)
+        with self.assertRaises(ValueError): render_yolo_detections(views, [[{"corners": [[1, 1]], "confidence": 0.9}], []], detection_frame=True)
+
     def test_draw_obb_rotated_polygon_is_immutable_and_validates_inputs(self):
         image = np.zeros((100, 100), dtype=np.uint8)
         corners = np.array([[10, 30], [40, 10], [70, 40], [40, 60]], dtype=float)
@@ -95,6 +108,18 @@ class YoloObbPipelineTests(unittest.TestCase):
         self.assertIsNone(payload["hands"]["1"]["landmarks_3d"])
         self.assertIsNot(payload["hands"]["0"]["raw"], record.hands[0].raw_observations)
         dumps_frame_record(record)
+
+    def test_raw_observations_reject_reserved_canonical_collisions(self):
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            HandDiagnostics(raw_observations={"iou": 0.2}).to_jsonable()
+
+    def test_diagnostics_reject_unsupported_values_and_extra_hand_ids_at_boundary(self):
+        with self.assertRaises(TypeError):
+            HandDiagnostics(raw_observations={"object": object()})
+        with self.assertRaises(ValueError):
+            FrameDiagnostics(0, hands={2: HandDiagnostics()})
+        with self.assertRaises(TypeError):
+            FrameDiagnostics(0, timestamp=object())
     def test_watchdog_measurement_deep_copies_nested_json_and_validates_contract(self):
         per_view = {0: 0.5}
         measurement = WatchdogMeasurement(1, 0.5, 0.1, 2, 0.0, True, "ok", per_view, {0: 0.0})

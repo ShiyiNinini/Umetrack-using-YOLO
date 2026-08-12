@@ -6,6 +6,10 @@ from typing import Any, Mapping, Optional
 import numpy as np
 
 SCHEMA_VERSION = 1
+_RAW_RESERVED_KEYS = {
+    "yolo_confidence", "association_score", "iou", "center_distance",
+    "wrist_jump_mm", "outside_ratio", "matched_views",
+}
 
 def _finite(value, name):
     if value is None: return None
@@ -39,6 +43,14 @@ class HandDiagnostics:
     reset_recovery_reason: Optional[str] = None
     raw_observations: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        if not isinstance(self.raw_observations, Mapping):
+            raise TypeError("raw_observations must be a mapping")
+        for key, value in self.raw_observations.items():
+            if str(key) in _RAW_RESERVED_KEYS:
+                raise ValueError(f"raw_observations key {key!r} is reserved")
+            _native(value)
+
     def to_jsonable(self):
         if self.state not in {"absent", "detecting", "tracking", "recovering"}: raise ValueError("invalid state")
         if self.roi_source not in {"yolo", "previous_pose", "none"}: raise ValueError("invalid roi_source")
@@ -65,6 +77,17 @@ class FrameDiagnostics:
     timings: Mapping[str, Any] = field(default_factory=dict)
     hands: Mapping[int, HandDiagnostics] = field(default_factory=dict)
 
+    def __post_init__(self):
+        if not isinstance(self.hands, Mapping):
+            raise TypeError("hands must be a mapping")
+        for key, value in self.hands.items():
+            if isinstance(key, (bool, np.bool_)) or not isinstance(key, (int, np.integer)) or int(key) not in (0, 1):
+                raise ValueError("hands may contain only hand IDs 0 and 1")
+            if not isinstance(value, HandDiagnostics):
+                raise TypeError("hands values must be HandDiagnostics")
+        _native(self.timestamp)
+        _native(dict(self.timings))
+
     def to_jsonable(self):
         if not isinstance(self.frame_index, int) or isinstance(self.frame_index, bool) or self.frame_index < 0: raise ValueError("frame_index must be non-negative int")
         if not isinstance(self.yolo_ran, bool): raise ValueError("yolo_ran must be bool")
@@ -79,7 +102,9 @@ def _native(value):
     if isinstance(value, Mapping): return {str(k): _native(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)): return [_native(v) for v in value]
     if isinstance(value, float) and not math.isfinite(value): raise ValueError("non-finite value")
-    return value
+    if value is None or isinstance(value, (bool, int, str)): return value
+    if isinstance(value, float): return value
+    raise TypeError(f"unsupported non-JSON-native value: {type(value).__name__}")
 
 def serialize_frame_record(record: FrameDiagnostics): return record.to_jsonable()
 def frame_record_to_jsonable(record: FrameDiagnostics): return record.to_jsonable()

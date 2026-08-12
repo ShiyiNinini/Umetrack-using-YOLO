@@ -1,6 +1,7 @@
 """Projection and drawing of UmeTrack landmarks on camera images."""
 
 from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from typing import Dict, Optional, Tuple
 
 import cv2
@@ -69,15 +70,52 @@ def render_yolo_detections(rendered_views, detections_by_view, *, detection_fram
     if not detection_frame:
         return views
     states, roi_sources = states or {}, roi_sources or {}
-    for view_idx, detections in (detections_by_view or {}).items():
+    if isinstance(detections_by_view, Mapping):
+        items = list(detections_by_view.items())
+    elif isinstance(detections_by_view, Sequence) and not isinstance(detections_by_view, (str, bytes)):
+        if len(detections_by_view) != len(views):
+            raise ValueError("detections_by_view sequence must contain one entry per rendered view")
+        items = list(enumerate(detections_by_view))
+    elif detections_by_view is None:
+        items = []
+    else:
+        raise ValueError("detections_by_view must be a mapping or indexed view sequence")
+    for view_idx, detections in items:
+        if isinstance(view_idx, (bool, np.bool_)) or not isinstance(view_idx, (int, np.integer)):
+            raise ValueError("detection view index must be an integer")
+        view_idx = int(view_idx)
         if view_idx not in range(len(views)):
-            continue
-        for detection in detections or ():
-            corners = getattr(detection, "corners", detection.get("corners") if isinstance(detection, dict) else None)
-            hand = getattr(detection, "hand_index", getattr(detection, "hand_hint", detection.get("hand_index", detection.get("hand_hint", 0)) if isinstance(detection, dict) else 0))
-            confidence = getattr(detection, "confidence", detection.get("confidence") if isinstance(detection, dict) else None)
+            raise ValueError(f"detection view index out of range: {view_idx}")
+        if detections is None:
+            detections = ()
+        if isinstance(detections, (str, bytes, Mapping)):
+            raise ValueError("detections for a view must be a sequence")
+        try:
+            iterator = iter(detections)
+        except TypeError as error:
+            raise ValueError("detections for a view must be iterable") from error
+        for detection in iterator:
+            if isinstance(detection, Mapping):
+                corners = detection.get("corners")
+                confidence = detection.get("confidence")
+                hand = detection.get("hand_index", detection.get("hand_hint", 0))
+            else:
+                corners = getattr(detection, "corners", None)
+                confidence = getattr(detection, "confidence", None)
+                hand = getattr(detection, "hand_index", getattr(detection, "hand_hint", 0))
             if corners is None or confidence is None:
-                continue
+                raise ValueError("detection must provide corners and confidence")
+            if isinstance(confidence, (bool, np.bool_)):
+                raise ValueError("detection confidence must be finite numeric")
+            try:
+                confidence = float(confidence)
+            except (TypeError, ValueError) as error:
+                raise ValueError("detection confidence must be finite numeric") from error
+            if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                raise ValueError("detection confidence must be finite and in [0, 1]")
+            if isinstance(hand, (bool, np.bool_)) or not isinstance(hand, (int, np.integer)):
+                raise ValueError("detection hand index must be an integer")
+            hand = int(hand)
             style = HAND_STYLES.get(int(hand), HAND_STYLES[0])
             state = states.get(int(hand), "")
             source = roi_sources.get(int(hand), "yolo")
