@@ -28,6 +28,7 @@ DEFAULT_MAX_LOG_DIAGONAL_RATIO = math.log(4.0)
 DEFAULT_MAX_VERTICAL_CENTER_DIFFERENCE = 1.0
 DEFAULT_MIN_RAY_ANGLE_SINE = 1.0e-6
 HANDEDNESS_DISAGREEMENT_PENALTY = 0.25
+TEMPORAL_DISTANCE_TIE_DECIMALS = 6
 
 
 @dataclass(frozen=True)
@@ -394,7 +395,7 @@ def assign_hand_identities(
     previous_poses,
     max_relock_distance_mm: float = 150.0,
 ) -> Tuple[Tuple[int, StereoObbPair], ...]:
-    """Assign distinct 0/1 identities by temporal, geometry, then class cost."""
+    """Assign distinct 0/1 identities by count, temporal, geometry, then class."""
     max_relock_distance_mm = _positive_finite(
         max_relock_distance_mm, "max_relock_distance_mm"
     )
@@ -410,26 +411,15 @@ def assign_hand_identities(
             for assigned_ids in permutations((0, 1), size):
                 feasible = True
                 for pair, hand_index in zip(subset, assigned_ids):
-                    distances = {
-                        previous_index: float(
-                            np.linalg.norm(pair.geometry.world_point - previous_point)
+                    if hand_index in previous:
+                        distance = float(
+                            np.linalg.norm(
+                                pair.geometry.world_point - previous[hand_index]
+                            )
                         )
-                        for previous_index, previous_point in previous.items()
-                    }
-                    close_ids = {
-                        previous_index
-                        for previous_index, distance in distances.items()
-                        if distance <= max_relock_distance_mm
-                    }
-                    if close_ids:
-                        if hand_index not in close_ids:
+                        if distance > max_relock_distance_mm:
                             feasible = False
                             break
-                    elif hand_index in previous:
-                        # Never relabel a distant physical candidate onto an
-                        # established identity solely because YOLO voted for it.
-                        feasible = False
-                        break
                 if feasible:
                     choices.append(tuple(zip(assigned_ids, subset)))
 
@@ -445,9 +435,9 @@ def assign_hand_identities(
                     retained += 1
                     temporal_distance += distance
         return (
-            -retained,
             -len(assignment),
-            temporal_distance,
+            -retained,
+            round(temporal_distance, TEMPORAL_DISTANCE_TIE_DECIMALS),
             sum(pair.geometry.cost for _, pair in assignment),
             sum(
                 _class_assignment_penalty(pair, hand_index)

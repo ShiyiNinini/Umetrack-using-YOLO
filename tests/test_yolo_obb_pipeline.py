@@ -826,6 +826,43 @@ class YoloStereoBootstrapTests(unittest.TestCase):
         self.assertGreater(seeds[0].detections[0].center[0], 320.0)
         self.assertLess(seeds[1].detections[0].center[0], 320.0)
 
+    def test_closest_pair_owns_existing_id_and_nearby_unclaimed_pair_fills_missing_id(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[10.0, 0.0, 450.0], [100.0, 0.0, 450.0]]
+        # Both class votes oppose the required temporal ownership: the closest
+        # candidate votes hand 1 and the farther candidate votes hand 0.
+        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        previous = {0: self.pose_at([0.0, 0.0, 450.0])}
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, previous)
+
+        self.assertEqual(set(seeds), {0, 1})
+        self.assertAlmostEqual(seeds[0].detections[0].center[0], 320.0 + 320.0 * 10.0 / 450.0)
+        self.assertAlmostEqual(seeds[1].detections[0].center[0], 320.0 + 320.0 * 100.0 / 450.0)
+        self.assertEqual(seeds[0].detections[0].hand_hint, 1)
+        self.assertEqual(seeds[1].detections[0].hand_hint, 0)
+
+    def test_equidistant_temporal_tie_uses_soft_class_cost_independent_of_input_order(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[-18.0, 0.0, 450.0], [82.0, 0.0, 450.0]]
+        previous = {0: self.pose_at([32.0, 0.0, 450.0])}
+        forward = self.stereo_detections(cameras, worlds, [1, 0])
+        reversed_order = [list(reversed(view)) for view in forward]
+
+        first = YoloStereoBootstrap().seed(frame, forward, previous)
+        second = YoloStereoBootstrap().seed(frame, reversed_order, previous)
+
+        self.assertEqual(set(first), {0, 1})
+        self.assertEqual(set(second), {0, 1})
+        self.assertGreater(first[0].detections[0].center[0], 320.0)
+        self.assertGreater(second[0].detections[0].center[0], 320.0)
+        self.assertEqual(first[0].detections[0].hand_hint, 0)
+        self.assertEqual(second[0].detections[0].hand_hint, 0)
+
     def test_global_matching_maximizes_pairs_before_cost_in_greedy_trap(self):
         from lib.realtime.yolo_bootstrap import associate_stereo_detections
 
