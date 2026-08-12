@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from lib.realtime.capture import StereoVideoCapture
-from run_yolo_obb_umetrack_replay import ReplayRuntime, build_parser, process_frame
+from run_yolo_obb_umetrack_replay import ReplayRuntime, build_parser, process_frame, _validate_seed_payload, _validate_tracking
 
 
 class FakeVideoCapture:
@@ -250,6 +250,77 @@ class ReplayRuntimeTests(unittest.TestCase):
 
         self.assertTrue(left.released)
         self.assertTrue(right.released)
+
+
+class ReplayMatrixTests(unittest.TestCase):
+    class Cam:
+        width = 848; height = 800
+        def world_to_eye(self, points): return np.asarray(points, dtype=float) + np.array([0, 0, 1000.0])
+        def eye_to_window(self, points): return np.asarray(points, dtype=float)[..., :2] + 200.0
+
+    class Cal:
+        def __init__(self): self.cameras = [ReplayMatrixTests.Cam(), ReplayMatrixTests.Cam()]
+
+    class Coord:
+        def __init__(self): self.states = {0: "tracking", 1: "absent"}; self.detects = 0; self.observes = []
+        def should_detect(self, i, tracked): self.detects += 1; return i == 0
+        def seedable_hands(self): return {0, 1}
+        def get_state(self, h): return self.states[h]
+        def accept_seed(self, h): self.states[h] = "tracking"
+        def mark_tracked(self, h): self.states[h] = "tracking"
+        def observe(self, h, valid, reason): self.observes.append((h, valid, reason))
+
+    def frame(self):
+        im = np.zeros((800, 848), np.uint8)
+        views = [type("V", (), {"camera": self.Cam(), "camera_angle": 0.0})(), type("V", (), {"camera": self.Cam(), "camera_angle": 0.0})()]
+        return type("F", (), {"left": im, "right": im, "views": views})()
+
+    def runtime(self, outputs, seed_map):
+        class D:
+            calls = 0
+            def detect(self, images): self.calls += 1; return []
+        class B:
+            def seed(self, frame, detections, previous): return seed_map
+        class T:
+            track_calls = 0; reset_calls = []
+            def track_frame(self, frame, model, crops): self.track_calls += 1; return type("R", (), {"hand_poses": outputs.pop(0)})()
+            def gen_crop_cameras(self, *a, **k): return {}
+            def reset_history(self, h): self.reset_calls.append(h)
+        return ReplayRuntime(D(), B(), self.Coord(), T(), object(), self.Cal(), lambda f, c: f)
+
+    def pose(self):
+        return type("P", (), {"landmarks": np.ones((21, 3), float)})()
+
+    def test_join_both_directions_and_single_track_call(self):
+        for initial, joined in [({0: self.pose()}, {0: self.pose(), 1: self.pose()}), ({1: self.pose()}, {0: self.pose(), 1: self.pose()})]:
+            outputs = [joined, joined]
+            seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4,2)), 1: np.zeros((4,2))}})()
+            rt = self.runtime(outputs, {1: seed} if 1 not in initial else {0: seed})
+            # no calibrated projection for object crop fakes: verify tracking call contract only
+            rt.calibration = self.Cal()
+            process_frame(rt, 0, self.frame()); process_frame(rt, 1, self.frame())
+            self.assertEqual(rt.tracker.track_calls, 2)
+
+    def test_only_lost_hand_reset(self):
+        outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.calibration = object()
+        process_frame(rt, 0, self.frame()); process_frame(rt, 1, self.frame())
+        self.assertEqual(rt.tracker.reset_calls, [[1]])
+
+    def test_invalid_seed_and_tracking_payloads_rejected(self):
+        with self.assertRaises(ValueError): _validate_seed_payload(type("S", (), {"crop_cameras": {0: object()}})())
+        with self.assertRaises(ValueError): _validate_tracking(type("R", (), {"hand_poses": {0: type("P", (), {"landmarks": np.full((21,3), np.nan)})()}})())
+
+    def test_watchdog_only_detector_frames_and_diagnostics_have_both_hands(self):
+        outputs = [{0: self.pose()}, {0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.calibration = self.Cal()
+        calls = []
+        rt.watchdog_fn = lambda d, obs, f: calls.append(obs) or (True, "ok")
+        process_frame(rt, 0, self.frame()); second = process_frame(rt, 1, self.frame())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(set(second.diagnostics["hands"]), {"0", "1"})
 
 
 if __name__ == "__main__":

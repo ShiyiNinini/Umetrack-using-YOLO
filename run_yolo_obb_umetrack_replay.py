@@ -60,6 +60,7 @@ class ReplayRuntime:
     frame_results: list[FrameResult] = field(default_factory=list)
     watchdog_fn: Callable[[Any, Any, Any], Any] | None = None
     pose_validator: Callable[[Any, Any], Any] | None = None
+    projection_observations: dict[int, Any] = field(default_factory=dict)
 
 
 def _valid_seed(seed: Any) -> bool:
@@ -101,6 +102,57 @@ def _validate_tracking(result: Any) -> None:
                     raise ValueError("tracked landmarks must have shape (21, 3)")
                 if not np.all(np.isfinite(arr)):
                     raise ValueError("tracked pose/landmarks must be finite")
+        for name in ("joint_angles", "wrist_xform"):
+            value = getattr(pose, name, None)
+            if value is not None and not np.all(np.isfinite(np.asarray(value, dtype=float))):
+                raise ValueError("tracked pose/landmarks must be finite")
+
+
+def _landmarks_for_pose(hand_model: Any, pose: Any, hand: int) -> np.ndarray | None:
+    """Return the canonical 21x3 world landmarks for a UmeTrack pose."""
+    if pose is None or not hasattr(pose, "joint_angles") or not hasattr(pose, "wrist_xform"):
+        value = getattr(pose, "landmarks", None)
+        if value is None:
+            return None
+        arr = np.asarray(value, dtype=float)
+    else:
+        from lib.tracker.perspective_crop import landmarks_from_hand_pose
+        arr = np.asarray(landmarks_from_hand_pose(hand_model, pose, int(hand)), dtype=float)
+    if arr.shape != (21, 3) or not np.all(np.isfinite(arr)):
+        raise ValueError("tracked landmarks must have finite shape (21, 3)")
+    return arr
+
+
+def _build_projection_observations(runtime: ReplayRuntime, poses: Mapping[int, Any], detections: Any,
+                                   stereo_frame: Any) -> dict[int, Any]:
+    cameras = getattr(runtime.calibration, "cameras", None)
+    if cameras is None or len(cameras) != 2:
+        return {}
+    result: dict[int, Any] = {}
+    for hand, pose in poses.items():
+        landmarks = _landmarks_for_pose(runtime.hand_model, pose, int(hand))
+        if landmarks is None:
+            continue
+        projected: dict[int, Any] = {}
+        depths: dict[int, float] = {}
+        for view, camera in enumerate(cameras):
+            eye = np.asarray(camera.world_to_eye(landmarks), dtype=float)
+            pixels = np.asarray(camera.eye_to_window(eye), dtype=float)
+            if eye.shape != (21, 3) or pixels.shape != (21, 2) or not np.all(np.isfinite(eye)) or not np.all(np.isfinite(pixels)):
+                raise ValueError("non-finite landmark projection")
+            visible = (eye[:, 2] > 0) & (pixels[:, 0] >= 0) & (pixels[:, 0] < camera.width) & (pixels[:, 1] >= 0) & (pixels[:, 1] < camera.height)
+            projected[view] = {"points": pixels, "visible": visible.tolist()}
+            depths[view] = float(np.median(eye[:, 2]))
+        obbs: dict[int, Any] = {}
+        if isinstance(detections, Mapping):
+            per_hand = detections.get(hand, detections)
+            per_hand = getattr(per_hand, "detections", per_hand)
+            if isinstance(per_hand, Mapping):
+                for view, det in per_hand.items():
+                    obbs[int(view)] = getattr(det, "corners", det)
+        result[int(hand)] = {"landmarks": landmarks, "projected": projected, "obbs": obbs,
+                             "depth": depths, "depth_consistency": abs(depths[0] - depths[1])}
+    return result
 
 
 def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -> FrameResult:
@@ -155,17 +207,28 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     lost = set(previous) - set(poses)
     if lost and hasattr(runtime.tracker, "reset_history"):
         runtime.tracker.reset_history(sorted(lost))
+    runtime.projection_observations = _build_projection_observations(runtime, poses, seeds if run_yolo else {}, stereo_frame)
+    if seeds:
+        missing = set(seeds) - set(runtime.projection_observations)
+        if missing:
+            raise ValueError(f"seeded hands missing projection observations: {sorted(missing)}")
+    decisions: dict[int, dict[str, Any]] = {}
     for hand in poses:
         runtime.coordinator.mark_tracked(int(hand))
         # Watchdog observations are meaningful only on detector verification
         # frames; tracking-only frames must not advance anomaly streaks.
         if run_yolo and runtime.watchdog_fn is not None:
-            valid, reason = runtime.watchdog_fn(detections, pose if 'pose' in locals() else poses[hand], stereo_frame)
+            observation = runtime.projection_observations.get(int(hand))
+            valid, reason = runtime.watchdog_fn(detections, observation, stereo_frame)
+            decisions[int(hand)] = {"valid": bool(valid), "reason": str(reason)}
             if hasattr(runtime.coordinator, "observe"):
                 runtime.coordinator.observe(int(hand), bool(valid), "ok" if valid else str(reason))
     runtime.previous_poses = poses
     fr = FrameResult(frame_index, run_yolo, poses, seeds, detections,
-                     {"hands": {str(h): {"tracked": h in poses} for h in (0, 1)}})
+                     {"hands": {str(h): {"tracked": h in poses,
+                                          "landmarks": (runtime.projection_observations.get(h) or {}).get("landmarks").tolist() if h in runtime.projection_observations else None,
+                                          "raw": (runtime.projection_observations.get(h) or {}).get("projected"),
+                                          "decision": decisions.get(h)} for h in (0, 1)}})
     runtime.frame_results.append(fr)
     return fr
 
@@ -215,11 +278,11 @@ def main(argv: list[str] | None = None) -> int:
     tracker = HandTracker(load_pretrained_model(pose_model_path), HandTrackerOpts())
     detector = YoloObbDetector(args.model)
     bootstrap = YoloStereoBootstrap(margin=args.margin, output_size=tuple(map(int, tracker._input_size)))
-    def watchdog(detections, pose, frame):
-        observations = getattr(runtime, "projection_observations", None)
-        if observations is None:
-            return True, "ok"
-        measurement = evaluate_watchdog(observations[0], observations[1], image_size=observations[2])
+    def watchdog(detections, observation, frame):
+        if not observation or not observation.get("projected") or not observation.get("obbs"):
+            return False, "missing_projection_observations"
+        sizes = {0: (frame.left.shape[1], frame.left.shape[0]), 1: (frame.right.shape[1], frame.right.shape[0])}
+        measurement = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
         return measurement.valid, measurement.reason
     runtime = ReplayRuntime(
         detector, bootstrap,
