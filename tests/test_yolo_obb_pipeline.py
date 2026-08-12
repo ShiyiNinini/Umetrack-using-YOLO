@@ -91,6 +91,15 @@ class YoloObbPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             detection.corners[0, 0] = 8
 
+    def test_detection_corners_do_not_alias_the_constructor_input(self):
+        source = np.array([[0, 0], [4, 0], [4, 3], [0, 3]], dtype=np.float64)
+        detection = ObbDetection(0, 1, 1, 0.75, source)
+
+        source[0, 0] = 99
+
+        self.assertEqual(detection.corners[0, 0], 0.0)
+        self.assertFalse(detection.corners.flags.writeable)
+
     def test_returns_empty_when_result_has_no_obb(self):
         self.assertEqual(detections_from_result(FakeResult(None), 1, 0.25), [])
 
@@ -233,6 +242,41 @@ class YoloObbPipelineTests(unittest.TestCase):
     def test_accepts_normalized_string_integer_model_names_and_returns_model(self):
         model = FakeModel(names={"0": "left_hand", "1": "right_hand"})
         self.assertIs(validate_obb_model(model), model)
+
+    def test_rejects_lossy_or_ambiguous_model_name_maps(self):
+        invalid_maps = [
+            {False: "left_hand", 1: "right_hand"},
+            {0.0: "left_hand", 1: "right_hand"},
+            {np.nan: "left_hand", 1: "right_hand"},
+            {" 0": "left_hand", "1": "right_hand"},
+            {"+0": "left_hand", "1": "right_hand"},
+            {"00": "left_hand", "1": "right_hand"},
+            {"0.0": "left_hand", "1": "right_hand"},
+            {0: "wrong", "0": "left_hand", 1: "right_hand"},
+            {0: object(), 1: "right_hand"},
+            {0: "left_hand", 1: "right_hand", 2: "other"},
+        ]
+        for names in invalid_maps:
+            with self.subTest(names=names):
+                with self.assertRaisesRegex(ValueError, "names|key|value|extra|duplicate"):
+                    validate_obb_model(FakeModel(names=names))
+
+    def test_accepts_integer_and_numpy_integer_model_name_keys(self):
+        model = FakeModel(names={np.int64(0): "left_hand", np.int32(1): "right_hand"})
+        self.assertIs(validate_obb_model(model), model)
+
+    def test_public_parser_rejects_invalid_confidence_and_view_index(self):
+        result = FakeResult(
+            FakeObb([[[0, 0], [4, 0], [4, 4], [0, 4]]], [0], [0.9])
+        )
+        for confidence in (True, "bad", np.nan, np.inf, -0.1, 1.1):
+            with self.subTest(confidence=confidence):
+                with self.assertRaisesRegex(ValueError, "confidence"):
+                    detections_from_result(result, 0, confidence)
+        for view_index in (True, 0.0, 0.5, 2, -1, "0"):
+            with self.subTest(view_index=view_index):
+                with self.assertRaisesRegex(ValueError, "view_index"):
+                    detections_from_result(result, view_index, 0.25)
 
     def test_detector_batches_two_images_once_with_exact_predict_arguments(self):
         results = [FakeResult(None), FakeResult(None)]

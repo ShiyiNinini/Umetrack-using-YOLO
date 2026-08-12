@@ -6,6 +6,7 @@ is a class-derived soft hint; it does not associate hands between views.
 
 from dataclasses import dataclass
 import numbers
+from collections.abc import Mapping
 
 import numpy as np
 
@@ -61,8 +62,33 @@ def _as_numpy(value):
 
 
 def _normalise_names(names):
-    items = names.items() if hasattr(names, "items") else enumerate(names)
-    return {int(key): str(value) for key, value in items}
+    if not isinstance(names, Mapping):
+        raise ValueError("model names must be a mapping")
+    normalised = {}
+    for key, value in names.items():
+        if isinstance(key, str):
+            if key not in ("0", "1"):
+                raise ValueError(f"model names has noncanonical string key {key!r}")
+            normalised_key = int(key)
+        elif isinstance(key, (bool, np.bool_)):
+            raise ValueError(f"model names key {key!r} must not be boolean")
+        elif isinstance(key, numbers.Integral):
+            normalised_key = int(key)
+        else:
+            raise ValueError(f"model names key {key!r} must be an integer or '0'/'1'")
+        if normalised_key in normalised:
+            raise ValueError(
+                f"model names has duplicate normalized key {normalised_key!r}"
+            )
+        if not isinstance(value, str):
+            raise ValueError(
+                f"model names value for key {key!r} must be a string, got {type(value).__name__}"
+            )
+        normalised[normalised_key] = value
+    extra_keys = set(normalised) - set(EXPECTED_NAMES)
+    if extra_keys:
+        raise ValueError(f"model names has extra keys {sorted(extra_keys)!r}")
+    return normalised
 
 
 def validate_obb_model(model):
@@ -71,8 +97,11 @@ def validate_obb_model(model):
     received_names = getattr(model, "names", None)
     try:
         names = _normalise_names(received_names)
-    except (TypeError, ValueError):
-        names = received_names
+    except ValueError as error:
+        raise ValueError(
+            "YOLO OBB model names contract is invalid: "
+            f"{error}; received names={received_names!r}"
+        ) from error
     if task != "obb" or names != EXPECTED_NAMES:
         raise ValueError(
             "YOLO OBB model contract mismatch: expected "
@@ -132,6 +161,10 @@ def _normalise_detection_arrays(obb):
 
 def detections_from_result(result, view_index, confidence):
     """Normalize one Ultralytics result into at most two valid OBB detections."""
+    confidence = _finite_real(confidence, "confidence")
+    if not 0.0 <= confidence <= 1.0:
+        raise ValueError("confidence must be in [0, 1]")
+    view_index = _view_index(view_index)
     if result.obb is None:
         return []
     obb = result.obb
@@ -211,3 +244,12 @@ def _finite_real(value, name):
     if not np.isfinite(number):
         raise ValueError(f"{name} must be a finite numeric value")
     return number
+
+
+def _view_index(value):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
+        raise ValueError("view_index must be an integral non-boolean value of 0 or 1")
+    value = int(value)
+    if value not in (0, 1):
+        raise ValueError("view_index must be 0 or 1")
+    return value
