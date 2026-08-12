@@ -31,12 +31,14 @@ class FrameResult:
     detection_ran: bool
     tracked_hands: dict[int, Any] = field(default_factory=dict)
     seeds: dict[int, Any] = field(default_factory=dict)
+    detections: Any = None
+    diagnostics: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
     def to_jsonable(self) -> dict[str, Any]:
         return {"frame_index": self.frame_index, "detection_ran": self.detection_ran,
                 "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
-                "error": self.error}
+                "error": self.error, "diagnostics": self.diagnostics}
 
 FrameDiagnostics = FrameResult
 
@@ -55,6 +57,7 @@ class ReplayRuntime:
     previous_poses: dict[int, Any] = field(default_factory=dict)
     previous_landmarks: dict[int, Any] = field(default_factory=dict)
     frame_results: list[FrameResult] = field(default_factory=list)
+    watchdog_fn: Callable[[Any, Any, Any], Any] | None = None
 
 
 def _valid_seed(seed: Any) -> bool:
@@ -140,7 +143,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         )
         _validate_tracking(result)
     except Exception as exc:
-        fr = FrameResult(frame_index, run_yolo, {}, seeds, str(exc))
+        fr = FrameResult(frame_index, run_yolo, {}, seeds, detections, {}, str(exc))
         runtime.frame_results.append(fr)
         raise
     poses = dict(getattr(result, "hand_poses", result if isinstance(result, Mapping) else {}))
@@ -152,10 +155,13 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         runtime.coordinator.mark_tracked(int(hand))
         # Watchdog observations are meaningful only on detector verification
         # frames; tracking-only frames must not advance anomaly streaks.
-        if run_yolo and hasattr(runtime.coordinator, "observe"):
-            runtime.coordinator.observe(int(hand), True, "ok")
+        if run_yolo and runtime.watchdog_fn is not None:
+            valid, reason = runtime.watchdog_fn(detections, pose if 'pose' in locals() else poses[hand], stereo_frame)
+            if hasattr(runtime.coordinator, "observe"):
+                runtime.coordinator.observe(int(hand), bool(valid), "ok" if valid else str(reason))
     runtime.previous_poses = poses
-    fr = FrameResult(frame_index, run_yolo, poses, seeds)
+    fr = FrameResult(frame_index, run_yolo, poses, seeds, detections,
+                     {"hands": {str(h): {"tracked": h in poses} for h in (0, 1)}})
     runtime.frame_results.append(fr)
     return fr
 
@@ -221,7 +227,10 @@ def main(argv: list[str] | None = None) -> int:
         records = Path(args.json_output).open("w", encoding="utf-8")
         for index, frame in enumerate(capture.frames()):
             result = process_frame(runtime, index, frame)
-            side = np.concatenate((frame.left, frame.right), axis=1)
+            from lib.realtime.overlay import render_yolo_detections
+            views = render_yolo_detections([frame.left, frame.right], result.detections,
+                                           detection_frame=result.detection_ran)
+            side = np.concatenate(views, axis=1)
             writer.write(cv2.cvtColor(side, cv2.COLOR_GRAY2BGR))
             records.write(json.dumps(result.to_jsonable(), sort_keys=True) + "\n")
         return 0
