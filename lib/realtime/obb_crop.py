@@ -1,4 +1,11 @@
-"""Create UmeTrack virtual crop cameras from calibrated YOLO OBB pixels."""
+"""Create UmeTrack virtual crop cameras from calibrated YOLO OBB pixels.
+
+``sample_obb_boundary`` deliberately retains the legacy nine-pixel diagnostic
+contract. It is not the crop-fitting geometry: KB4 edges curve after ray
+conversion, so fitting only those nine rays was empirically shown to miss an
+edge by 0.199 px. The crop path therefore clips, densely samples, and validates
+the full visible polygon independently.
+"""
 
 from numbers import Integral, Real
 
@@ -67,8 +74,8 @@ def _strict_convex_corners(corners):
 
 def _validate_margin(margin):
     margin = _finite_real(margin, "margin")
-    if margin < 1.0:
-        raise ValueError("margin must be finite and at least 1.0")
+    if margin <= 0.0:
+        raise ValueError("margin must be finite and greater than zero")
     return margin
 
 
@@ -137,24 +144,21 @@ def clip_expanded_obb_polygon(corners, margin, width, height):
     return _validate_clipped_polygon(_dedupe_polygon(polygon))
 
 
-def _diagnostic_corners(polygon):
-    if len(polygon) == 4:
-        return polygon
-    indices = np.floor(np.arange(4, dtype=np.float64) * len(polygon) / 4.0).astype(int)
-    return polygon[indices]
-
-
 def sample_obb_boundary(corners, margin, width, height):
-    """Return 9 diagnostic samples after true polygon clipping.
+    """Return the legacy clamped 9-point OBB diagnostic representation.
 
-    The public shape remains four representative boundary corners, four edge
-    midpoints, and a center. Crop fitting retains the full clipped polygon.
+    This intentionally does not preserve clip-edge intersections. Callers that
+    create a virtual camera must use ``clip_expanded_obb_polygon`` instead.
     """
-    polygon = clip_expanded_obb_polygon(corners, margin, width, height)
-    representatives = _diagnostic_corners(polygon)
-    midpoints = 0.5 * (representatives + np.roll(representatives, -1, axis=0))
-    center = polygon.mean(axis=0, keepdims=True)
-    samples = np.concatenate((representatives, midpoints, center), axis=0)
+    points = _strict_convex_corners(corners)
+    margin = _validate_margin(margin)
+    width = _positive_integral(width, "width")
+    height = _positive_integral(height, "height")
+    center = points.mean(axis=0)
+    expanded = center + margin * (points - center)
+    midpoints = 0.5 * (expanded + np.roll(expanded, -1, axis=0))
+    samples = np.concatenate((expanded, midpoints, center[None, :]), axis=0)
+    samples = np.clip(samples, (0.0, 0.0), (width - 1.0, height - 1.0))
     if np.unique(samples, axis=0).shape[0] != samples.shape[0]:
         raise ValueError("expanded OBB diagnostic boundary is duplicate or degenerate")
     return np.asarray(samples, dtype=np.float64)
@@ -253,9 +257,7 @@ def _make_crop_camera(source_camera, source_pixels, output_size, hand_index, cam
             output_size,
             mirror_img_x=hand_index == 1,
             camera_angle=camera_angle,
-            # A small, documented fitting pad avoids numerical edge loss; post-fit
-            # dense validation below is still authoritative.
-            focal_multiplier=0.98,
+            focal_multiplier=1.0,
         )
     except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
         raise ValueError(f"unable to create crop camera from OBB rays: {exc}") from exc

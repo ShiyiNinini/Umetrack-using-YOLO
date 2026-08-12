@@ -205,6 +205,20 @@ class YoloObbPipelineTests(unittest.TestCase):
         self.assertEqual(samples.dtype, np.float64)
         np.testing.assert_allclose(samples, expected)
 
+    def test_samples_clamped_expanded_original_diagnostic_geometry_after_clip(self):
+        corners = np.array([[-100.0, 330.0], [300.0, 150.0], [300.0, 650.0], [-100.0, 470.0]])
+
+        samples = sample_obb_boundary(corners, 1.0, 848, 800)
+
+        expected = np.array(
+            [
+                [0.0, 330.0], [300.0, 150.0], [300.0, 650.0], [0.0, 470.0],
+                [100.0, 240.0], [300.0, 400.0], [100.0, 560.0], [0.0, 400.0],
+                [100.0, 400.0],
+            ]
+        )
+        np.testing.assert_allclose(samples, expected)
+
     def test_sampling_rejects_invalid_geometry_parameters_and_clamped_degeneracy(self):
         valid = np.array([[400, 360], [440, 360], [440, 400], [400, 400]])
         invalid_corners = [
@@ -220,7 +234,7 @@ class YoloObbPipelineTests(unittest.TestCase):
             with self.subTest(corners=corners):
                 with self.assertRaisesRegex(ValueError, "corners|quadrilateral"):
                     sample_obb_boundary(corners, 1.4, 848, 800)
-        for margin in (True, "bad", np.nan, np.inf, 0.99, 0, -1):
+        for margin in (True, "bad", np.nan, np.inf, 0, -1):
             with self.subTest(margin=margin):
                 with self.assertRaisesRegex(ValueError, "margin"):
                     sample_obb_boundary(valid, margin, 848, 800)
@@ -230,6 +244,13 @@ class YoloObbPipelineTests(unittest.TestCase):
                     sample_obb_boundary(valid, 1.4, width, height)
         with self.assertRaisesRegex(ValueError, "clip|span|degenerate|collapsed|intersection"):
             sample_obb_boundary(np.array([[-20, -20], [-10, -20], [-10, -10], [-20, -10]]), 1.4, 848, 800)
+
+    def test_sampling_accepts_positive_shrinking_margin(self):
+        corners = np.array([[400.0, 360.0], [440.0, 360.0], [440.0, 400.0], [400.0, 400.0]])
+
+        samples = sample_obb_boundary(corners, 0.99, 848, 800)
+
+        np.testing.assert_allclose(samples[0], [400.2, 360.2])
 
     def test_sampling_clamps_near_edge_without_collapsing(self):
         samples = sample_obb_boundary(
