@@ -13,6 +13,9 @@ from lib.realtime.yolo_obb import (
     detections_from_result,
     validate_obb_model,
 )
+from lib.realtime.calibration import FactoryIntrinsics, KannalaBrandt4CameraModel
+from lib.realtime.obb_crop import crop_camera_from_obb, sample_obb_boundary
+from lib.tracker.tracker import _warp_image
 
 
 class FakeTensor:
@@ -56,6 +59,148 @@ class FakeModel:
 
 
 class YoloObbPipelineTests(unittest.TestCase):
+    def _source_camera(self):
+        transform = np.eye(4, dtype=np.float64)
+        transform[:3, 3] = (17.0, -4.0, 9.0)
+        return KannalaBrandt4CameraModel.from_factory(
+            FactoryIntrinsics(
+                width=848,
+                height=800,
+                fx=285.0,
+                fy=286.0,
+                cx=424.0,
+                cy=400.0,
+                coeffs=(0.01, -0.001, 0.0001, -0.00001),
+                model="kannala_brandt4",
+            ),
+            camera_to_world_xf=transform,
+        )
+
+    def test_samples_expanded_obb_corners_midpoints_and_center_in_order(self):
+        corners = np.array([[400, 360], [440, 360], [440, 400], [400, 400]])
+
+        samples = sample_obb_boundary(corners, margin=1.5, width=848, height=800)
+
+        expected = np.array(
+            [
+                [390, 350], [450, 350], [450, 410], [390, 410],
+                [420, 350], [450, 380], [420, 410], [390, 380], [420, 380],
+            ],
+            dtype=np.float64,
+        )
+        self.assertEqual(samples.shape, (9, 2))
+        self.assertEqual(samples.dtype, np.float64)
+        np.testing.assert_allclose(samples, expected)
+
+    def test_sampling_rejects_invalid_geometry_parameters_and_clamped_degeneracy(self):
+        valid = np.array([[400, 360], [440, 360], [440, 400], [400, 400]])
+        invalid_corners = [
+            np.zeros((4, 3)),
+            np.array([[0, 0], [1, 0], [2, 0], [3, 0]]),
+            np.array([[0, 0], [4, 4], [0, 4], [4, 0]]),
+            np.array([[0, 0], [4, 0], [4, 0], [0, 4]]),
+            np.array([[np.nan, 0], [4, 0], [4, 4], [0, 4]]),
+            np.array([[False, False], [True, False], [True, True], [False, True]]),
+            np.array([[0 + 1j, 0], [4 + 1j, 0], [4 + 1j, 4], [0 + 1j, 4]]),
+        ]
+        for corners in invalid_corners:
+            with self.subTest(corners=corners):
+                with self.assertRaisesRegex(ValueError, "corners|quadrilateral"):
+                    sample_obb_boundary(corners, 1.4, 848, 800)
+        for margin in (True, "bad", np.nan, np.inf, 0, -1):
+            with self.subTest(margin=margin):
+                with self.assertRaisesRegex(ValueError, "margin"):
+                    sample_obb_boundary(valid, margin, 848, 800)
+        for width, height in ((True, 800), (848.0, 800), (848, 0), (848, "800")):
+            with self.subTest(width=width, height=height):
+                with self.assertRaisesRegex(ValueError, "width|height"):
+                    sample_obb_boundary(valid, 1.4, width, height)
+        with self.assertRaisesRegex(ValueError, "span|degenerate|collapsed"):
+            sample_obb_boundary(np.array([[-20, -20], [-10, -20], [-10, -10], [-20, -10]]), 1.4, 848, 800)
+
+    def test_sampling_clamps_near_edge_without_collapsing(self):
+        samples = sample_obb_boundary(
+            np.array([[0, 40], [20, 30], [30, 70], [5, 80]]), 1.4, 848, 800
+        )
+
+        self.assertGreaterEqual(samples[:, 0].min(), 0.0)
+        self.assertGreaterEqual(samples[:, 1].min(), 0.0)
+        self.assertLessEqual(samples[:, 0].max(), 847.0)
+        self.assertLessEqual(samples[:, 1].max(), 799.0)
+        self.assertTrue(np.any(samples[:, 0] == 0.0))
+
+    def test_crop_camera_contains_expanded_boundary_and_preserves_source_center(self):
+        source = self._source_camera()
+        corners = np.array([[380, 330], [470, 350], [450, 440], [360, 420]])
+        samples = sample_obb_boundary(corners, 1.4, source.width, source.height)
+
+        crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0)
+        pixels = crop.eye_to_window(
+            crop.world_to_eye(source.eye_to_world(source.window_to_eye(samples) * 1000.0))
+        )
+
+        self.assertEqual((crop.width, crop.height), (96, 96))
+        self.assertEqual(type(crop).__name__, "PinholePlaneCameraModel")
+        np.testing.assert_allclose(
+            crop.camera_to_world_xf[:3, 3], source.camera_to_world_xf[:3, 3], atol=1e-8
+        )
+        self.assertTrue(np.all(np.isfinite(pixels)))
+        self.assertGreaterEqual(pixels.min(), -1e-6)
+        self.assertLessEqual(pixels.max(), 95.0 + 1e-6)
+
+    def test_crop_camera_mirrors_only_the_right_hand(self):
+        source = self._source_camera()
+        corners = np.array([[380, 360], [460, 360], [460, 440], [380, 440]])
+        left = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0)
+        right = crop_camera_from_obb(source, corners, (96, 96), 1, 0.0)
+        source_pair = np.array([[400.0, 400.0], [440.0, 400.0]])
+        world_pair = source.eye_to_world(source.window_to_eye(source_pair) * 1000.0)
+        left_pair = left.eye_to_window(left.world_to_eye(world_pair))
+        right_pair = right.eye_to_window(right.world_to_eye(world_pair))
+
+        self.assertGreater(left_pair[1, 0], left_pair[0, 0])
+        self.assertLess(right_pair[1, 0], right_pair[0, 0])
+
+    def test_crop_camera_supports_near_edge_obb_and_actual_warp(self):
+        source = self._source_camera()
+        corners = np.array([[2, 40], [60, 30], [70, 110], [5, 120]])
+
+        crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.2)
+        warped = _warp_image(
+            source,
+            crop,
+            np.tile(np.arange(source.width, dtype=np.uint8), (source.height, 1)),
+        )
+
+        self.assertEqual(warped.shape, (96, 96))
+        self.assertTrue(np.all(np.isfinite(warped)))
+
+    def test_crop_camera_rejects_invalid_contract_and_bad_calibrated_rays(self):
+        source = self._source_camera()
+        corners = np.array([[380, 360], [460, 360], [460, 440], [380, 440]])
+        for hand_index in (True, -1, 2, 0.0, "0"):
+            with self.subTest(hand_index=hand_index):
+                with self.assertRaisesRegex(ValueError, "hand_index"):
+                    crop_camera_from_obb(source, corners, (96, 96), hand_index, 0.0)
+        for output_size in ((96,), (96, True), (96.0, 96), (0, 96), (96, "96")):
+            with self.subTest(output_size=output_size):
+                with self.assertRaisesRegex(ValueError, "output_size"):
+                    crop_camera_from_obb(source, corners, output_size, 0, 0.0)
+        for angle in (True, "bad", np.nan, np.inf):
+            with self.subTest(angle=angle):
+                with self.assertRaisesRegex(ValueError, "camera_angle"):
+                    crop_camera_from_obb(source, corners, (96, 96), 0, angle)
+
+        class BadRayCamera:
+            width = 848
+            height = 800
+            camera_to_world_xf = np.eye(4)
+
+            def window_to_eye(self, _samples):
+                return np.zeros((9, 3))
+
+        with self.assertRaisesRegex(ValueError, "rays|forward"):
+            crop_camera_from_obb(BadRayCamera(), corners, (96, 96), 0, 0.0)
     def test_expected_names_are_the_exact_stereo_hand_contract(self):
         self.assertEqual(EXPECTED_NAMES, {0: "left_hand", 1: "right_hand"})
 
