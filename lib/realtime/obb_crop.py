@@ -159,6 +159,8 @@ def sample_obb_boundary(corners, margin, width, height):
     midpoints = 0.5 * (expanded + np.roll(expanded, -1, axis=0))
     samples = np.concatenate((expanded, midpoints, center[None, :]), axis=0)
     samples = np.clip(samples, (0.0, 0.0), (width - 1.0, height - 1.0))
+    if np.ptp(samples[:, 0]) < 2.0 or np.ptp(samples[:, 1]) < 2.0:
+        raise ValueError("expanded OBB diagnostic boundary has insufficient span")
     if np.unique(samples, axis=0).shape[0] != samples.shape[0]:
         raise ValueError("expanded OBB diagnostic boundary is duplicate or degenerate")
     return np.asarray(samples, dtype=np.float64)

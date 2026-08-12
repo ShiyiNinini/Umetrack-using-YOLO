@@ -244,6 +244,13 @@ class YoloObbPipelineTests(unittest.TestCase):
                     sample_obb_boundary(valid, 1.4, width, height)
         with self.assertRaisesRegex(ValueError, "clip|span|degenerate|collapsed|intersection"):
             sample_obb_boundary(np.array([[-20, -20], [-10, -20], [-10, -10], [-20, -10]]), 1.4, 848, 800)
+        with self.assertRaisesRegex(ValueError, "span|collapsed|degenerate"):
+            sample_obb_boundary(
+                np.array([[-5.0, 0.0], [1.0, 2.0], [1.5, 10.0], [-4.0, 8.0]]),
+                1.0,
+                3,
+                12,
+            )
 
     def test_sampling_accepts_positive_shrinking_margin(self):
         corners = np.array([[400.0, 360.0], [440.0, 360.0], [440.0, 400.0], [400.0, 400.0]])
