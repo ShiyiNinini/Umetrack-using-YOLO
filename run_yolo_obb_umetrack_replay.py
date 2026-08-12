@@ -20,10 +20,23 @@ from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
 from lib.realtime.yolo_state import evaluate_watchdog
 from lib.realtime.yolo_obb import YoloObbDetector
 from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+from lib.realtime.yolo_bootstrap import associate_stereo_detections, assign_hand_identities
 from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 
 
 DEFAULT_MODEL = "/Users/nishiyi/Documents/FYP/best.pt"
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (np.integer, np.floating, np.bool_)):
+        return value.item()
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
 
 
 @dataclass
@@ -39,7 +52,7 @@ class FrameResult:
     def to_jsonable(self) -> dict[str, Any]:
         return {"frame_index": self.frame_index, "detection_ran": self.detection_ran,
                 "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
-                "error": self.error, "diagnostics": self.diagnostics}
+                "error": self.error, "diagnostics": _jsonable(self.diagnostics)}
 
 FrameDiagnostics = FrameResult
 
@@ -61,6 +74,7 @@ class ReplayRuntime:
     watchdog_fn: Callable[[Any, Any, Any], Any] | None = None
     pose_validator: Callable[[Any, Any], Any] | None = None
     projection_observations: dict[int, Any] = field(default_factory=dict)
+    max_depth_consistency_mm: float = 100.0
 
 
 def _valid_seed(seed: Any) -> bool:
@@ -155,6 +169,17 @@ def _build_projection_observations(runtime: ReplayRuntime, poses: Mapping[int, A
     return result
 
 
+def _associate_current_obbs(runtime: ReplayRuntime, detections: Any, previous: Mapping[int, Any]) -> dict[int, Any]:
+    cameras = getattr(runtime.calibration, "cameras", None)
+    if cameras is None or not isinstance(detections, (list, tuple)) or len(detections) != 2:
+        return {}
+    try:
+        pairs = associate_stereo_detections(cameras, detections)
+        return {int(hand): {0: pair.left, 1: pair.right} for hand, pair in assign_hand_identities(pairs, previous)}
+    except (ValueError, np.linalg.LinAlgError):
+        return {}
+
+
 def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -> FrameResult:
     """Process exactly one frame, with one optional YOLO and one track call."""
     if frame_index < 0:
@@ -207,11 +232,30 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     lost = set(previous) - set(poses)
     if lost and hasattr(runtime.tracker, "reset_history"):
         runtime.tracker.reset_history(sorted(lost))
-    runtime.projection_observations = _build_projection_observations(runtime, poses, seeds if run_yolo else {}, stereo_frame)
+    current_obbs = _associate_current_obbs(runtime, detections, previous) if run_yolo else {}
+    used_association = bool(current_obbs)
+    if run_yolo and not current_obbs:
+        current_obbs = {int(hand): dict(getattr(seed, "detections", {})) for hand, seed in seeds.items()}
+    runtime.projection_observations = _build_projection_observations(runtime, poses, current_obbs, stereo_frame)
+    for hand, observation in runtime.projection_observations.items():
+        consistency = observation.get("depth_consistency")
+        if not np.isfinite(consistency) or consistency > runtime.max_depth_consistency_mm:
+            raise ValueError(f"hand {hand} depth consistency exceeds threshold")
     if seeds:
         missing = set(seeds) - set(runtime.projection_observations)
         if missing:
             raise ValueError(f"seeded hands missing projection observations: {sorted(missing)}")
+        sizes = {0: (stereo_frame.left.shape[1], stereo_frame.left.shape[0]), 1: (stereo_frame.right.shape[1], stereo_frame.right.shape[0])}
+        for hand in seeds:
+            observation = runtime.projection_observations[hand]
+            if set(observation.get("obbs", {})) != {0, 1}:
+                raise ValueError(f"seeded hand {hand} missing stereo OBB observations")
+            if used_association:
+                measurement = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
+            else:
+                measurement = None
+            if measurement is not None and not measurement.valid:
+                raise ValueError(f"seeded hand {hand} failed OBB verification: {measurement.reason}")
     decisions: dict[int, dict[str, Any]] = {}
     for hand in poses:
         runtime.coordinator.mark_tracked(int(hand))

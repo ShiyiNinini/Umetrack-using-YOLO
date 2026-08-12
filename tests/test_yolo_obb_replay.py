@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from lib.realtime.capture import StereoVideoCapture
-from run_yolo_obb_umetrack_replay import ReplayRuntime, build_parser, process_frame, _validate_seed_payload, _validate_tracking
+from run_yolo_obb_umetrack_replay import ReplayRuntime, FrameResult, build_parser, process_frame, _validate_seed_payload, _validate_tracking
 
 
 class FakeVideoCapture:
@@ -389,6 +389,12 @@ class ReplayMatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "boom"): replay.main(["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(out), "--json-output", str(js)])
             self.assertTrue(Writer.instance.released)
             self.assertTrue(Capture.instance.closed); self.assertTrue(records.closed)
+
+    def test_frame_result_serializes_projection_arrays(self):
+        import json
+        result = FrameResult(0, True, diagnostics={"hands": {"0": {"raw": {0: {"points": np.zeros((21, 2))}}}}})
+        payload = json.dumps(result.to_jsonable(), allow_nan=False)
+        self.assertIn("points", payload)
 
 
 if __name__ == "__main__":
