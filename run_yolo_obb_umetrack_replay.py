@@ -17,6 +17,7 @@ import cv2
 
 from lib.realtime.capture import StereoVideoCapture
 from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+from lib.realtime.yolo_state import evaluate_watchdog
 from lib.realtime.yolo_obb import YoloObbDetector
 from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
@@ -58,6 +59,7 @@ class ReplayRuntime:
     previous_landmarks: dict[int, Any] = field(default_factory=dict)
     frame_results: list[FrameResult] = field(default_factory=list)
     watchdog_fn: Callable[[Any, Any, Any], Any] | None = None
+    pose_validator: Callable[[Any, Any], Any] | None = None
 
 
 def _valid_seed(seed: Any) -> bool:
@@ -142,6 +144,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             runtime.camera_angles, min_num_crops=runtime.min_num_crops,
         )
         _validate_tracking(result)
+        if runtime.pose_validator is not None:
+            runtime.pose_validator(result, input_frame)
     except Exception as exc:
         fr = FrameResult(frame_index, run_yolo, {}, seeds, detections, {}, str(exc))
         runtime.frame_results.append(fr)
@@ -211,12 +215,19 @@ def main(argv: list[str] | None = None) -> int:
     tracker = HandTracker(load_pretrained_model(pose_model_path), HandTrackerOpts())
     detector = YoloObbDetector(args.model)
     bootstrap = YoloStereoBootstrap(margin=args.margin, output_size=tuple(map(int, tracker._input_size)))
+    def watchdog(detections, pose, frame):
+        observations = getattr(runtime, "projection_observations", None)
+        if observations is None:
+            return True, "ok"
+        measurement = evaluate_watchdog(observations[0], observations[1], image_size=observations[2])
+        return measurement.valid, measurement.reason
     runtime = ReplayRuntime(
         detector, bootstrap,
         YoloTrackingCoordinator(args.search_interval, args.verify_interval, args.anomalies),
         tracker, hand_model, calibration,
         input_frame_from_stereo, tuple(calibration.camera_angles), args.min_num_crops,
     )
+    runtime.watchdog_fn = watchdog
     capture = writer = records = None
     try:
         capture = StereoVideoCapture(args.left_video, args.right_video)
