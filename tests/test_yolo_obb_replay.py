@@ -396,6 +396,39 @@ class ReplayMatrixTests(unittest.TestCase):
         payload = json.dumps(result.to_jsonable(), allow_nan=False)
         self.assertIn("points", payload)
 
+    def test_tracked_hand_verification_without_seed_uses_real_watchdog_and_stays_tracking(self):
+        from lib.realtime.yolo_state import evaluate_watchdog
+        outputs = [{0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.calibration = self.Cal()
+        points = np.array([[190,190],[210,190],[210,210],[190,210]] + [[200,200]]*17, float)
+        obb = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
+        seen = []
+        def watchdog(_detections, observation, _frame):
+            seen.append(evaluate_watchdog({0: points, 1: points}, {0: obb, 1: obb}, image_size={0: (848, 800), 1: (848, 800)}))
+            return seen[-1].valid, seen[-1].reason
+        rt.watchdog_fn = watchdog
+        process_frame(rt, 0, self.frame())
+        self.assertEqual(len(seen), 1); self.assertEqual(rt.coordinator.states[0], "tracking")
+
+    def test_depth_consistency_rejects_excessive_and_nonfinite_values(self):
+        class FarCam(self.Cam):
+            def __init__(self, offset): self.offset = offset
+            def world_to_eye(self, points): return np.asarray(points, float) + np.array([0, 0, self.offset])
+        for offset in (1000.0, float("nan")):
+            rt = self.runtime([{0: self.pose()}], {})
+            rt.calibration = type("C", (), {"cameras": [FarCam(0.0), FarCam(offset)]})()
+            with self.assertRaises(ValueError): process_frame(rt, 0, self.frame())
+
+    def test_mismatching_watchdog_obb_invalidates_only_one_hand(self):
+        from lib.realtime.yolo_state import evaluate_watchdog
+        points = np.array([[190,190],[210,190],[210,210],[190,210]] + [[200,200]]*17, float)
+        good = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
+        bad = good + 400.0
+        first = evaluate_watchdog({0: points, 1: points}, {0: good, 1: good}, image_size={0: (848, 800), 1: (848, 800)})
+        second = evaluate_watchdog({0: points, 1: points}, {0: good, 1: bad}, image_size={0: (848, 800), 1: (848, 800)})
+        self.assertTrue(first.valid); self.assertFalse(second.valid)
+
 
 if __name__ == "__main__":
     unittest.main()
