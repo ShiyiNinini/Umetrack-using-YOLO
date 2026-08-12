@@ -144,6 +144,8 @@ class WatchdogMeasurement:
             value = getattr(self, name)
             if not isinstance(value, Mapping) or any(not _view_key_valid(k) for k in value):
                 raise ValueError(f"{name} must use view keys 0 and 1")
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in value.values()):
+                raise ValueError(f"{name} values must be numeric non-bool")
             copied = {int(k): float(v) for k, v in value.items()}
             if any(not math.isfinite(v) or v < 0 or (name.endswith("iou") and v > 1) or (name.endswith("ratio") and v > 1) for v in copied.values()):
                 raise ValueError(f"{name} values are out of range")
@@ -276,11 +278,13 @@ class YoloTrackingCoordinator:
     def observe(self, hand_index: int, valid: bool, reason: str = "", measurement: WatchdogMeasurement | None = None) -> set[int]:
         h = self._hand(hand_index)
         if not isinstance(valid, bool): raise ValueError("valid must be bool")
-        self.latest[h] = measurement if measurement is not None else reason
-        self.latest_reasons[h] = reason
+        if not isinstance(reason, str) or (valid and reason != "ok") or (not valid and (not reason or reason == "ok")):
+            raise ValueError("valid and reason are incoherent")
         if measurement is not None:
             if not isinstance(measurement, WatchdogMeasurement): raise ValueError("measurement must be WatchdogMeasurement")
             if measurement.valid != valid or measurement.reason != reason: raise ValueError("measurement and observation decision disagree")
+        self.latest[h] = measurement if measurement is not None else reason
+        self.latest_reasons[h] = reason
         if valid:
             self.anomaly_streaks[h] = 0; self.states[h] = HandLifecycle.TRACKING; return set()
         self.anomaly_streaks[h] += 1

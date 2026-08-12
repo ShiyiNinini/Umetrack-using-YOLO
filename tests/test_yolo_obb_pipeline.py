@@ -103,14 +103,30 @@ class YoloObbPipelineTests(unittest.TestCase):
         points = np.array([[0., 0.], [1., 0.], [1., 1.]])
         with self.assertRaises(ValueError): evaluate_watchdog({0: points, 1: [[0, 0]]}, {0: (0, 0, 1, 1)})
         c = YoloTrackingCoordinator(max_anomalies=2)
-        c.mark_tracked(0); c.observe(0, False); c.mark_detecting(0)
+        c.mark_tracked(0); c.observe(0, False, "lost"); c.mark_detecting(0)
         self.assertEqual(c.streaks[0], 0)
-        c.observe(0, False)
+        c.observe(0, False, "lost")
         self.assertEqual(c.streaks[0], 1)
         c.mark_recovering(0)
         self.assertEqual(c.streaks[0], 0)
         c.mark_tracked(1); c.mark_recovering(0)
         self.assertTrue(c.should_detect(1, (1,)))
+
+    def test_watchdog_rejects_boolean_per_view_metrics(self):
+        with self.assertRaises(ValueError):
+            WatchdogMeasurement(1, 0.5, 0.1, None, 0.0, True, "ok", {0: True}, {})
+
+    def test_observe_requires_coherent_reason_and_is_atomic_on_rejection(self):
+        c = YoloTrackingCoordinator()
+        c.mark_tracked(0)
+        before = (dict(c.states), dict(c.streaks), dict(c.latest), dict(c.latest_reasons))
+        with self.assertRaises(ValueError): c.observe(0, True, "bad")
+        self.assertEqual((c.states, c.streaks, c.latest, c.latest_reasons), before)
+        with self.assertRaises(ValueError): c.observe(0, False, "")
+        self.assertEqual((c.states, c.streaks, c.latest, c.latest_reasons), before)
+        measurement = WatchdogMeasurement(0, None, None, None, None, False, "lost")
+        with self.assertRaises(ValueError): c.observe(0, True, "ok", measurement)
+        self.assertEqual((c.states, c.streaks, c.latest, c.latest_reasons), before)
 
     def test_yolo_watchdog_measurement_is_frozen_and_jsonable(self):
         measurement = WatchdogMeasurement(
@@ -133,11 +149,11 @@ class YoloObbPipelineTests(unittest.TestCase):
         self.assertEqual([i for i in range(31) if c.should_detect(i, (0,))], [0, 10, 20, 30])
         self.assertEqual([i for i in range(61) if c.should_detect(i, (0, 1))], [0, 30, 60])
         c.mark_tracked(0); c.mark_tracked(1)
-        self.assertEqual([c.observe(0, False), c.observe(0, False), c.observe(0, False)], [set(), set(), {0}])
+        self.assertEqual([c.observe(0, False, "lost"), c.observe(0, False, "lost"), c.observe(0, False, "lost")], [set(), set(), {0}])
         self.assertEqual(c.get_state(0), HandLifecycle.RECOVERING)
         self.assertEqual(c.get_state(1), HandLifecycle.TRACKING)
         self.assertTrue(c.should_detect(1, (1,)))
-        c.observe(0, True)
+        c.observe(0, True, "ok")
         self.assertEqual(c.get_state(0), HandLifecycle.TRACKING)
 
     def test_watchdog_pure_metrics_and_boundaries(self):
