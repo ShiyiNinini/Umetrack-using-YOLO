@@ -25,7 +25,8 @@ class TriangulationResult:
         return float(np.median(self.reprojection_errors_px[self.valid]))
 
 
-def _world_ray(camera: CameraModel, pixel: np.ndarray):
+def world_ray(camera: CameraModel, pixel: np.ndarray):
+    """Return a calibrated viewing ray as ``(world_origin, unit_direction)``."""
     origin = np.asarray(camera.camera_to_world_xf[:3, 3], dtype=np.float64)
     eye_ray = np.asarray(camera.window_to_eye(pixel), dtype=np.float64)
     world_point = np.asarray(camera.eye_to_world(eye_ray), dtype=np.float64)
@@ -34,7 +35,8 @@ def _world_ray(camera: CameraModel, pixel: np.ndarray):
     return origin, direction
 
 
-def _closest_ray_midpoint(origin0, direction0, origin1, direction1):
+def closest_ray_midpoint(origin0, direction0, origin1, direction1):
+    """Return the midpoint of the closest points on two infinite world rays."""
     system = np.column_stack((direction0, -direction1))
     parameters, _, _, _ = np.linalg.lstsq(system, origin1 - origin0, rcond=None)
     point0 = origin0 + direction0 * parameters[0]
@@ -63,9 +65,9 @@ def triangulate_landmarks(
     for index, (left_pixel, right_pixel) in enumerate(zip(left_pixels, right_pixels)):
         if not np.all(np.isfinite(left_pixel)) or not np.all(np.isfinite(right_pixel)):
             continue
-        left_origin, left_direction = _world_ray(cameras[0], left_pixel)
-        right_origin, right_direction = _world_ray(cameras[1], right_pixel)
-        point = _closest_ray_midpoint(
+        left_origin, left_direction = world_ray(cameras[0], left_pixel)
+        right_origin, right_direction = world_ray(cameras[1], right_pixel)
+        point = closest_ray_midpoint(
             left_origin, left_direction, right_origin, right_direction
         )
         left_eye = cameras[0].world_to_eye(point)

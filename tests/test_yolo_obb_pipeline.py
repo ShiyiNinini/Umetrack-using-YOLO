@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+import lib.realtime.geometry as stereo_geometry
 import lib.realtime.obb_crop as obb_crop
 from lib.realtime.yolo_obb import (
     EXPECTED_NAMES,
@@ -14,8 +15,11 @@ from lib.realtime.yolo_obb import (
     detections_from_result,
     validate_obb_model,
 )
+from lib.common.camera import PinholePlaneCameraModel
 from lib.realtime.calibration import FactoryIntrinsics, KannalaBrandt4CameraModel
 from lib.realtime.obb_crop import crop_camera_from_obb, sample_obb_boundary
+from lib.tracker.tracker import InputFrame, ViewData
+from lib.tracker.tracking_result import SingleHandPose
 from lib.tracker.tracker import _warp_image
 
 
@@ -99,6 +103,37 @@ class YoloObbPipelineTests(unittest.TestCase):
         self.assertLessEqual(projected[:, 0].max(), crop.width - 1.0 + 1e-4)
         self.assertGreaterEqual(projected[:, 1].min(), -1e-4)
         self.assertLessEqual(projected[:, 1].max(), crop.height - 1.0 + 1e-4)
+
+    def test_public_ray_helpers_preserve_triangulation_geometry(self):
+        self.assertTrue(hasattr(stereo_geometry, "world_ray"))
+        self.assertTrue(hasattr(stereo_geometry, "closest_ray_midpoint"))
+        left_xf = np.eye(4, dtype=np.float64)
+        right_xf = np.eye(4, dtype=np.float64)
+        right_xf[0, 3] = 64.0
+        cameras = [
+            PinholePlaneCameraModel(
+                640, 480, (320.0, 320.0), (320.0, 240.0), [], left_xf
+            ),
+            PinholePlaneCameraModel(
+                640, 480, (320.0, 320.0), (320.0, 240.0), [], right_xf
+            ),
+        ]
+        world = np.array([25.0, -15.0, 500.0])
+        pixels = [
+            camera.eye_to_window(camera.world_to_eye(world)) for camera in cameras
+        ]
+
+        rays = [
+            stereo_geometry.world_ray(camera, pixel)
+            for camera, pixel in zip(cameras, pixels)
+        ]
+        midpoint = stereo_geometry.closest_ray_midpoint(*rays[0], *rays[1])
+        triangulated = stereo_geometry.triangulate_landmarks(
+            cameras, np.array([pixels[0]]), np.array([pixels[1]])
+        )
+
+        np.testing.assert_allclose(midpoint, world, atol=1e-8)
+        np.testing.assert_allclose(triangulated.points_world[0], midpoint, atol=1e-8)
 
     def test_crop_camera_contains_dense_curved_kb4_boundary(self):
         source = self._source_camera()
@@ -652,6 +687,280 @@ class YoloObbPipelineTests(unittest.TestCase):
             detector = YoloObbDetector("loaded.pt")
         self.assertEqual(calls, ["loaded.pt"])
         self.assertIsInstance(detector.model, FakeModel)
+
+
+class YoloStereoBootstrapTests(unittest.TestCase):
+    def make_stereo(self):
+        left_xf = np.eye(4, dtype=np.float64)
+        right_xf = np.eye(4, dtype=np.float64)
+        right_xf[0, 3] = 64.0
+        cameras = [
+            PinholePlaneCameraModel(
+                640, 480, (320.0, 320.0), (320.0, 240.0), [], left_xf
+            ),
+            PinholePlaneCameraModel(
+                640, 480, (320.0, 320.0), (320.0, 240.0), [], right_xf
+            ),
+        ]
+        frame = InputFrame(
+            [
+                ViewData(np.zeros((480, 640), np.uint8), cameras[0], 0.0),
+                ViewData(np.zeros((480, 640), np.uint8), cameras[1], 0.1),
+            ]
+        )
+        return cameras, frame
+
+    @staticmethod
+    def detection(camera, world, view_index, hand_hint=0, half_size=20.0):
+        center = camera.eye_to_window(camera.world_to_eye(np.asarray(world)))
+        x, y = center
+        corners = np.array(
+            [
+                [x - half_size, y - half_size],
+                [x + half_size, y - half_size],
+                [x + half_size, y + half_size],
+                [x - half_size, y + half_size],
+            ]
+        )
+        return ObbDetection(view_index, hand_hint, hand_hint, 0.9, corners)
+
+    @staticmethod
+    def pose_at(world):
+        wrist = np.eye(4, dtype=np.float32)
+        wrist[:3, 3] = world
+        return SingleHandPose(np.zeros(20, np.float32), wrist, 1.0)
+
+    def stereo_detections(self, cameras, worlds, hints):
+        return [
+            [
+                self.detection(camera, world, view_index, hint)
+                for world, hint in zip(worlds, hints)
+            ]
+            for view_index, camera in enumerate(cameras)
+        ]
+
+    def test_pair_geometry_returns_immutable_typed_components_and_keeps_class_soft(self):
+        from lib.realtime.yolo_bootstrap import PairGeometry, pair_geometry
+
+        cameras, _ = self.make_stereo()
+        world = np.array([25.0, -15.0, 500.0])
+        left = self.detection(cameras[0], world, 0, hand_hint=0)
+        right = self.detection(cameras[1], world, 1, hand_hint=1)
+
+        measurement = pair_geometry(cameras, left, right)
+
+        self.assertIsInstance(measurement, PairGeometry)
+        np.testing.assert_allclose(measurement.world_point, world, atol=1e-7)
+        self.assertLess(measurement.reprojection_error_px, 1e-7)
+        self.assertLess(measurement.ray_separation_mm, 1e-7)
+        self.assertAlmostEqual(measurement.log_diagonal_ratio, 0.0)
+        self.assertGreater(measurement.handedness_disagreement_penalty, 0.0)
+        self.assertEqual(measurement.score, measurement.cost)
+        with self.assertRaises(ValueError):
+            measurement.world_point[0] = 999.0
+
+    def test_single_stereo_hand_seeds_without_waiting_for_two(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        detections = self.stereo_detections(cameras, [[40.0, 0.0, 450.0]], [0])
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, {})
+
+        self.assertEqual(set(seeds), {0})
+        self.assertEqual(set(seeds[0].crop_cameras), {0, 1})
+        self.assertEqual(set(seeds[0].detections), {0, 1})
+        self.assertEqual(type(seeds[0].crop_cameras[0]).__name__, "PinholePlaneCameraModel")
+
+    def test_only_hand_one_can_seed(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        detections = self.stereo_detections(cameras, [[-40.0, 0.0, 450.0]], [1])
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, {})
+
+        self.assertEqual(set(seeds), {1})
+
+    def test_two_hands_seed_with_unique_indices(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[-80.0, 0.0, 450.0], [90.0, 0.0, 500.0]]
+        detections = self.stereo_detections(cameras, worlds, [1, 0])
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, {})
+
+        self.assertEqual(set(seeds), {0, 1})
+        self.assertNotEqual(seeds[0].hand_index, seeds[1].hand_index)
+
+    def test_temporal_wrist_identity_beats_opposite_classes_after_crossing_order(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[75.0, 0.0, 450.0], [-75.0, 0.0, 450.0]]
+        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        detections[1].reverse()
+        previous = {
+            0: self.pose_at([78.0, 0.0, 450.0]),
+            1: self.pose_at([-78.0, 0.0, 450.0]),
+        }
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, previous)
+
+        self.assertGreater(seeds[0].detections[0].center[0], 320.0)
+        self.assertLess(seeds[1].detections[0].center[0], 320.0)
+        self.assertEqual(seeds[0].detections[0].hand_hint, 1)
+        self.assertEqual(seeds[1].detections[0].hand_hint, 0)
+
+    def test_new_second_hand_fills_missing_identity_without_changing_prior(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[82.0, 0.0, 450.0], [-90.0, 0.0, 450.0]]
+        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        previous = {0: self.pose_at([80.0, 0.0, 450.0])}
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, previous)
+
+        self.assertGreater(seeds[0].detections[0].center[0], 320.0)
+        self.assertLess(seeds[1].detections[0].center[0], 320.0)
+
+    def test_global_matching_maximizes_pairs_before_cost_in_greedy_trap(self):
+        from lib.realtime.yolo_bootstrap import associate_stereo_detections
+
+        cameras, _ = self.make_stereo()
+        depth = 450.0
+        left_world = [[0.0, 0.0, depth], [0.0, 14.0, depth]]
+        right_world = [[0.0, 1.0, depth], [0.0, -12.0, depth]]
+        left = [self.detection(cameras[0], p, 0, 0) for p in left_world]
+        right = [self.detection(cameras[1], p, 1, 0) for p in right_world]
+
+        pairs = associate_stereo_detections(
+            cameras,
+            [left, right],
+            max_reprojection_error_px=5.0,
+            max_vertical_center_difference=0.25,
+        )
+
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual([(p.left_index, p.right_index) for p in pairs], [(0, 1), (1, 0)])
+
+    def test_invalid_depth_reprojection_parallel_and_size_mismatch_are_filtered(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        valid_world = np.array([0.0, 0.0, 450.0])
+        invalid_cases = {}
+        for name, world in (("near", [0.0, 0.0, 50.0]), ("far", [0.0, 0.0, 1500.0])):
+            invalid_cases[name] = self.stereo_detections(cameras, [world], [0])
+        parallel_left = self.detection(cameras[0], valid_world, 0, 0)
+        parallel_right = ObbDetection(1, 0, 0, 0.9, parallel_left.corners)
+        invalid_cases["parallel"] = [[parallel_left], [parallel_right]]
+        left = self.detection(cameras[0], valid_world, 0, 0)
+        reprojection = self.detection(cameras[1], valid_world, 1, 0)
+        shifted = reprojection.corners + np.array([0.0, 80.0])
+        invalid_cases["reprojection"] = [[left], [ObbDetection(1, 0, 0, 0.9, shifted)]]
+        invalid_cases["size"] = [
+            [self.detection(cameras[0], valid_world, 0, 0, half_size=5.0)],
+            [self.detection(cameras[1], valid_world, 1, 0, half_size=80.0)],
+        ]
+
+        for name, detections in invalid_cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(YoloStereoBootstrap().seed(frame, detections, {}), {})
+
+    def test_crop_failure_for_one_pair_does_not_discard_the_other(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[-90.0, 0.0, 450.0], [90.0, 0.0, 450.0]]
+        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        real_crop = crop_camera_from_obb
+
+        def selective_crop(camera, corners, *args, **kwargs):
+            if np.asarray(corners).mean(axis=0)[0] < 300.0:
+                raise RuntimeError("isolated synthetic crop failure")
+            return real_crop(camera, corners, *args, **kwargs)
+
+        bootstrap = YoloStereoBootstrap()
+        with patch("lib.realtime.yolo_bootstrap.crop_camera_from_obb", side_effect=selective_crop):
+            seeds = bootstrap.seed(frame, detections, {})
+
+        self.assertEqual(len(seeds), 1)
+        self.assertEqual(len(bootstrap.last_failures), 1)
+
+    def test_constructor_and_seed_validate_malformed_contracts(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        for kwargs in (
+            {"output_size": [96, 96]},
+            {"output_size": (96, True)},
+            {"output_size": (0, 96)},
+            {"margin": 0},
+            {"margin": np.nan},
+            {"min_depth_mm": 0},
+            {"max_depth_mm": np.inf},
+            {"min_depth_mm": 500, "max_depth_mm": 100},
+            {"max_reprojection_error_px": 0},
+            {"max_ray_separation_mm": np.nan},
+            {"max_log_diagonal_ratio": -1},
+            {"max_vertical_center_difference": 0},
+            {"max_relock_distance_mm": np.inf},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    YoloStereoBootstrap(**kwargs)
+
+        cameras, frame = self.make_stereo()
+        detection = self.detection(cameras[0], [0.0, 0.0, 450.0], 0, 0)
+        bootstrap = YoloStereoBootstrap()
+        malformed = (
+            (InputFrame(frame.views[:1]), [[], []]),
+            (frame, [[]]),
+            (frame, [[], [], []]),
+            (frame, [[], [detection]]),
+        )
+        for bad_frame, bad_detections in malformed:
+            with self.subTest(views=len(bad_frame.views), detections=len(bad_detections)):
+                with self.assertRaises(ValueError):
+                    bootstrap.seed(bad_frame, bad_detections, {})
+
+    def test_seed_dicts_copy_inputs_and_tie_assignment_is_deterministic(self):
+        from lib.realtime.yolo_bootstrap import YoloHandSeed, YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        worlds = [[-60.0, 0.0, 450.0], [60.0, 0.0, 450.0]]
+        detections = self.stereo_detections(cameras, worlds, [0, 0])
+        first = YoloStereoBootstrap().seed(frame, detections, {})
+        second = YoloStereoBootstrap().seed(frame, detections, {})
+
+        self.assertEqual(
+            [first[index].detections[0].center[0] for index in sorted(first)],
+            [second[index].detections[0].center[0] for index in sorted(second)],
+        )
+        crop_input = {0: first[0].crop_cameras[0]}
+        detection_input = {0: first[0].detections[0]}
+        copied = YoloHandSeed(0, crop_input, detection_input, 1.0)
+        crop_input.clear()
+        detection_input.clear()
+        self.assertEqual(set(copied.crop_cameras), {0})
+        self.assertEqual(set(copied.detections), {0})
+        for invalid_hand_index in (True, 0.0, -1, 2, "0"):
+            with self.subTest(invalid_hand_index=invalid_hand_index):
+                with self.assertRaisesRegex(ValueError, "hand_index"):
+                    YoloHandSeed(invalid_hand_index, {}, {}, 1.0)
+
+    def test_far_new_hand_uses_missing_identity_instead_of_established_class_match(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        detections = self.stereo_detections(cameras, [[-120.0, 0.0, 450.0]], [0])
+        previous = {0: self.pose_at([120.0, 0.0, 450.0])}
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, previous)
+
+        self.assertEqual(set(seeds), {1})
 
 
 if __name__ == "__main__":
