@@ -4,7 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+from numbers import Integral
 from typing import Any, Mapping, Sequence
+from types import MappingProxyType
 
 import numpy as np
 
@@ -16,7 +18,14 @@ class HandLifecycle(str, Enum):
     RECOVERING = "recovering"
 
 
+def _view_key_valid(key: Any) -> bool:
+    return isinstance(key, Integral) and not isinstance(key, bool) and int(key) in (0, 1)
+
+
 def _array(value: Any, *, ndim: int | None = None, name: str = "value") -> np.ndarray:
+    raw = np.asarray(value)
+    if raw.dtype.kind in "bOUSc":
+        raise ValueError(f"{name} must be numeric")
     try:
         arr = np.asarray(value, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -75,14 +84,16 @@ def normalized_center_distance(projected_bbox: Any, obb: Any) -> float:
 
 def projection_outside_ratio(projected_points: Any, image_size: Sequence[float], visible: Any = None) -> float:
     points = _array(projected_points, ndim=2, name="projected_points")
-    if points.shape[1] != 2 or len(image_size) != 2:
+    try: size_len = len(image_size)
+    except TypeError as exc: raise ValueError("projected_points and image_size are malformed") from exc
+    if points.shape[1] != 2 or size_len != 2:
         raise ValueError("projected_points and image_size are malformed")
     width, height = _array(image_size, ndim=1, name="image_size")
     if width <= 0 or height <= 0:
         raise ValueError("image_size must be positive")
     if visible is not None:
-        mask = np.asarray(visible, dtype=bool)
-        if mask.shape != (len(points),):
+        mask = np.asarray(visible)
+        if mask.ndim != 1 or mask.shape != (len(points),) or any(type(v) is not bool for v in mask.tolist()):
             raise ValueError("visible mask length mismatch")
         return float(np.count_nonzero(~mask) / len(mask))
     outside = (points[:, 0] < 0) | (points[:, 1] < 0) | (points[:, 0] > width - 1) | (points[:, 1] > height - 1)
@@ -113,21 +124,38 @@ class WatchdogMeasurement:
     per_view_outside_ratio: Mapping[Any, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.matching_views, int) or isinstance(self.matching_views, bool) or self.matching_views < 0:
-            raise ValueError("matching_views must be a nonnegative integer")
+        if type(self.matching_views) is not int or not 0 <= self.matching_views <= 2:
+            raise ValueError("matching_views must be an integer in [0, 2]")
         for name in ("min_projected_iou", "normalized_center_distance", "wrist_jump_mm", "outside_ratio"):
             value = getattr(self, name)
-            if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0):
-                raise ValueError(f"{name} must be finite and nonnegative")
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"{name} must be finite and nonnegative")
+                if name in ("min_projected_iou", "outside_ratio") and value > 1:
+                    raise ValueError(f"{name} must be in [0, 1]")
+                object.__setattr__(self, name, float(value))
         if not isinstance(self.valid, bool) or not isinstance(self.reason, str):
             raise ValueError("valid and reason have invalid types")
+        if self.valid and self.reason != "ok":
+            raise ValueError("valid measurements must have reason 'ok'")
+        if not self.valid and (not self.reason or self.reason == "ok"):
+            raise ValueError("invalid measurements require a non-empty reason other than 'ok'")
+        for name in ("per_view_iou", "per_view_outside_ratio"):
+            value = getattr(self, name)
+            if not isinstance(value, Mapping) or any(not _view_key_valid(k) for k in value):
+                raise ValueError(f"{name} must use view keys 0 and 1")
+            copied = {int(k): float(v) for k, v in value.items()}
+            if any(not math.isfinite(v) or v < 0 or (name.endswith("iou") and v > 1) or (name.endswith("ratio") and v > 1) for v in copied.values()):
+                raise ValueError(f"{name} values are out of range")
+            object.__setattr__(self, name, MappingProxyType(copied))
 
     def to_jsonable(self) -> dict[str, Any]:
         measurements = {"matching_views": self.matching_views, "min_projected_iou": self.min_projected_iou,
                         "normalized_center_distance": self.normalized_center_distance,
                         "wrist_jump_mm": self.wrist_jump_mm, "outside_ratio": self.outside_ratio,
                         "per_view_iou": dict(self.per_view_iou), "per_view_outside_ratio": dict(self.per_view_outside_ratio)}
-        return {"measurements": measurements, "raw": measurements.copy(), "decision": {"valid": self.valid, "reason": self.reason}}
+        import copy
+        return {"measurements": copy.deepcopy(measurements), "raw": copy.deepcopy(measurements), "decision": {"valid": self.valid, "reason": self.reason}}
 
     @property
     def min_iou(self) -> float | None:
@@ -156,22 +184,42 @@ def evaluate_watchdog(projected_points_by_view: Mapping[Any, Any], yolo_obbs_by_
                       outside_ratio_threshold: float = .30) -> WatchdogMeasurement:
     if not isinstance(projected_points_by_view, Mapping) or not isinstance(yolo_obbs_by_view, Mapping):
         raise ValueError("view observations must be mappings")
-    matching = sorted(set(projected_points_by_view) & set(yolo_obbs_by_view), key=str)
+    for name, observations in (("projected_points_by_view", projected_points_by_view), ("yolo_obbs_by_view", yolo_obbs_by_view)):
+        if any(not _view_key_valid(k) for k in observations):
+            raise ValueError(f"{name} must use exact view keys 0 and 1")
+    for name, threshold, lo, hi in (("iou_threshold", iou_threshold, 0, 1), ("center_distance_threshold", center_distance_threshold, 0, None), ("wrist_jump_threshold_mm", wrist_jump_threshold_mm, 0, None), ("outside_ratio_threshold", outside_ratio_threshold, 0, 1)):
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold < lo or (hi is not None and threshold > hi):
+            raise ValueError(f"{name} must be finite and sensible")
+    def unpack_projected(value, view):
+        visible = None
+        if isinstance(value, Mapping):
+            visible = value.get("visible")
+            value = value.get("points", value.get("projected"))
+            if value is None: raise ValueError(f"projected[{view}] missing points")
+        axis_aligned_bbox(value)
+        if visible is not None:
+            # validate visibility even if this view is unmatched
+            projection_outside_ratio(value, (1, 1), visible)
+        return value, visible
+    projected_inputs = {v: unpack_projected(x, v) for v, x in projected_points_by_view.items()}
+    for v, x in yolo_obbs_by_view.items(): _box(x, f"obb[{v}]")
+    if image_size is not None:
+        if isinstance(image_size, Mapping):
+            if any(not _view_key_valid(k) for k in image_size): raise ValueError("image_size must use exact view keys 0 and 1")
+            for view, size in image_size.items():
+                dims = _array(size, ndim=1, name=f"image_size[{view}]")
+                if dims.shape != (2,) or np.any(dims <= 0): raise ValueError(f"image_size[{view}] must be positive width,height")
+            for v in set(projected_points_by_view) | set(yolo_obbs_by_view):
+                if v not in image_size: raise ValueError(f"image_size missing view {v}")
+        else:
+            dims = _array(image_size, ndim=1, name="image_size")
+            if dims.shape != (2,) or np.any(dims <= 0): raise ValueError("image_size must be positive width,height")
+    matching = sorted(set(projected_points_by_view) & set(yolo_obbs_by_view))
     if len(matching) < 2:
-        for view in matching:
-            projected_input = projected_points_by_view[view]
-            if isinstance(projected_input, Mapping):
-                projected_input = projected_input.get("points", projected_input.get("projected"))
-            axis_aligned_bbox(projected_input)
-            _box(yolo_obbs_by_view[view], f"obb[{view}]")
         return WatchdogMeasurement(len(matching), None, None, None, None, False, "no_matching_views")
     ious, centers, outs = {}, {}, {}
     for view in matching:
-        projected_input = projected_points_by_view[view]
-        visible = None
-        if isinstance(projected_input, Mapping):
-            visible = projected_input.get("visible")
-            projected_input = projected_input.get("points", projected_input.get("projected"))
+        projected_input, visible = projected_inputs[view]
         projected = axis_aligned_bbox(projected_input)
         obb = _box(yolo_obbs_by_view[view], f"obb[{view}]")
         ious[view] = bbox_iou(projected, obb)
@@ -204,26 +252,35 @@ class YoloTrackingCoordinator:
         self.latest_reasons = {0: "", 1: ""}
 
     def _hand(self, hand_index: int) -> int:
-        if hand_index not in (0, 1): raise ValueError("hand_index must be 0 or 1")
-        return hand_index
+        if not _view_key_valid(hand_index): raise ValueError("hand_index must be exact integer 0 or 1")
+        return int(hand_index)
 
     def should_detect(self, frame_index: int, tracked_hands: Sequence[int]) -> bool:
         if not isinstance(frame_index, int) or isinstance(frame_index, bool) or frame_index < 0: raise ValueError("frame_index must be nonnegative")
-        hands = set(tracked_hands)
-        if not hands <= {0, 1}: raise ValueError("tracked_hands must contain only 0 and 1")
+        try: values = list(tracked_hands)
+        except TypeError as exc: raise ValueError("tracked_hands must be an iterable of exact hand IDs") from exc
+        if any(not _view_key_valid(v) for v in values): raise ValueError("tracked_hands must contain exact IDs 0 and 1")
+        hands = {int(v) for v in values}
         if not hands: return True
-        if any(state in (HandLifecycle.RECOVERING, HandLifecycle.DETECTING) for state in self.states.values()): return True
+        if any(state is HandLifecycle.RECOVERING for state in self.states.values()): return True
         return frame_index % (self.search_interval if len(hands) == 1 else self.verify_interval) == 0
 
     def mark_tracked(self, hand_index: int) -> None:
         h = self._hand(hand_index); self.states[h] = HandLifecycle.TRACKING; self.anomaly_streaks[h] = 0
-    def mark_absent(self, hand_index: int) -> None: self.states[self._hand(hand_index)] = HandLifecycle.ABSENT
-    def mark_recovering(self, hand_index: int) -> None: self.states[self._hand(hand_index)] = HandLifecycle.RECOVERING
+    def mark_absent(self, hand_index: int) -> None:
+        h = self._hand(hand_index); self.states[h] = HandLifecycle.ABSENT; self.anomaly_streaks[h] = 0
+    def mark_detecting(self, hand_index: int) -> None:
+        h = self._hand(hand_index); self.states[h] = HandLifecycle.DETECTING; self.anomaly_streaks[h] = 0
+    def mark_recovering(self, hand_index: int) -> None:
+        h = self._hand(hand_index); self.states[h] = HandLifecycle.RECOVERING; self.anomaly_streaks[h] = 0
     def observe(self, hand_index: int, valid: bool, reason: str = "", measurement: WatchdogMeasurement | None = None) -> set[int]:
         h = self._hand(hand_index)
         if not isinstance(valid, bool): raise ValueError("valid must be bool")
         self.latest[h] = measurement if measurement is not None else reason
         self.latest_reasons[h] = reason
+        if measurement is not None:
+            if not isinstance(measurement, WatchdogMeasurement): raise ValueError("measurement must be WatchdogMeasurement")
+            if measurement.valid != valid or measurement.reason != reason: raise ValueError("measurement and observation decision disagree")
         if valid:
             self.anomaly_streaks[h] = 0; self.states[h] = HandLifecycle.TRACKING; return set()
         self.anomaly_streaks[h] += 1

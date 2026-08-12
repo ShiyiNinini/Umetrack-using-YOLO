@@ -69,6 +69,49 @@ class FakeModel:
 
 
 class YoloObbPipelineTests(unittest.TestCase):
+    def test_watchdog_measurement_deep_copies_nested_json_and_validates_contract(self):
+        per_view = {0: 0.5}
+        measurement = WatchdogMeasurement(1, 0.5, 0.1, 2, 0.0, True, "ok", per_view, {0: 0.0})
+        per_view[0] = 0.0
+        payload = measurement.to_jsonable()
+        payload["measurements"]["per_view_iou"][0] = 0.0
+        self.assertEqual(measurement.per_view_iou[0], 0.5)
+        self.assertIsNot(payload["raw"], payload["measurements"])
+        for kwargs in (
+            {"matching_views": True}, {"matching_views": 3},
+            {"min_projected_iou": 1.1}, {"outside_ratio": -0.1},
+            {"valid": True, "reason": "bad"}, {"valid": False, "reason": "ok"},
+        ):
+            values = dict(matching_views=0, min_projected_iou=None, normalized_center_distance=None,
+                          wrist_jump_mm=None, outside_ratio=None, valid=False, reason="bad")
+            values.update(kwargs)
+            with self.assertRaises(ValueError): WatchdogMeasurement(**values)
+
+    def test_watchdog_rejects_strict_visibility_ids_and_thresholds(self):
+        points = np.array([[0., 0.], [1., 0.], [1., 1.]])
+        with self.assertRaises(ValueError): projection_outside_ratio(points, (2, 2), [True, 0, True])
+        with self.assertRaises(ValueError): YoloTrackingCoordinator().should_detect(0, [False])
+        with self.assertRaises(ValueError): YoloTrackingCoordinator().should_detect(0, [0.0])
+        with self.assertRaises(ValueError): YoloTrackingCoordinator().should_detect(0, ["0"])
+        p = {0: points, 1: points}; o = {0: (0, 0, 1, 1), 1: (0, 0, 1, 1)}
+        with self.assertRaises(ValueError): evaluate_watchdog(p, o, iou_threshold=np.nan)
+        with self.assertRaises(ValueError): evaluate_watchdog(p, {0: o[0], 2: o[1]})
+        with self.assertRaisesRegex(ValueError, "missing"):
+            evaluate_watchdog(p, o, image_size={0: (2, 2)})
+
+    def test_watchdog_validates_unmatched_observations_and_lifecycle_resets(self):
+        points = np.array([[0., 0.], [1., 0.], [1., 1.]])
+        with self.assertRaises(ValueError): evaluate_watchdog({0: points, 1: [[0, 0]]}, {0: (0, 0, 1, 1)})
+        c = YoloTrackingCoordinator(max_anomalies=2)
+        c.mark_tracked(0); c.observe(0, False); c.mark_detecting(0)
+        self.assertEqual(c.streaks[0], 0)
+        c.observe(0, False)
+        self.assertEqual(c.streaks[0], 1)
+        c.mark_recovering(0)
+        self.assertEqual(c.streaks[0], 0)
+        c.mark_tracked(1); c.mark_recovering(0)
+        self.assertTrue(c.should_detect(1, (1,)))
+
     def test_yolo_watchdog_measurement_is_frozen_and_jsonable(self):
         measurement = WatchdogMeasurement(
             matching_views=2,
