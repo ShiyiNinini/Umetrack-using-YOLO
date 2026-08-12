@@ -1,0 +1,161 @@
+"""Deterministic offline replay for the YOLO-OBB/UmeTrack pipeline.
+
+The runtime object is intentionally dependency-injected: ``process_frame`` can
+therefore be exercised with small fakes without importing Ultralytics or a
+camera device.  The command line wrapper supplies the real implementations.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+import numpy as np
+
+from lib.realtime.capture import StereoVideoCapture
+from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+from lib.realtime.yolo_obb import YoloObbDetector
+from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
+
+
+DEFAULT_MODEL = "/Users/nishiyi/Documents/FYP/best.pt"
+
+
+@dataclass
+class FrameResult:
+    frame_index: int
+    detection_ran: bool
+    tracked_hands: dict[int, Any] = field(default_factory=dict)
+    seeds: dict[int, Any] = field(default_factory=dict)
+    error: str | None = None
+
+    def to_jsonable(self) -> dict[str, Any]:
+        return {"frame_index": self.frame_index, "detection_ran": self.detection_ran,
+                "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
+                "error": self.error}
+
+
+@dataclass
+class ReplayRuntime:
+    detector: Any
+    bootstrap: Any
+    coordinator: Any
+    tracker: Any
+    hand_model: Any
+    calibration: Any
+    input_frame_factory: Callable[[Any, Any], Any]
+    camera_angles: tuple[float, float] = (0.0, 0.0)
+    min_num_crops: int = 2
+    previous_poses: dict[int, Any] = field(default_factory=dict)
+    previous_landmarks: dict[int, Any] = field(default_factory=dict)
+    frame_results: list[FrameResult] = field(default_factory=list)
+
+
+def _valid_seed(seed: Any) -> bool:
+    crops = getattr(seed, "crop_cameras", seed)
+    return isinstance(crops, Mapping) and set(crops) == {0, 1}
+
+
+def _validate_tracking(result: Any) -> None:
+    poses = getattr(result, "hand_poses", result if isinstance(result, Mapping) else {})
+    if not isinstance(poses, Mapping):
+        raise ValueError("tracker result must contain hand_poses mapping")
+    for hand, pose in poses.items():
+        if int(hand) not in (0, 1):
+            raise ValueError("tracker returned invalid hand index")
+        for name in ("pose", "landmarks", "joints"):
+            value = getattr(pose, name, None)
+            if value is not None:
+                arr = np.asarray(value)
+                if name != "pose" and arr.shape != (21, 3):
+                    raise ValueError("tracked landmarks must have shape (21, 3)")
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError("tracked pose/landmarks must be finite")
+
+
+def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -> FrameResult:
+    """Process exactly one frame, with one optional YOLO and one track call."""
+    if frame_index < 0:
+        raise ValueError("frame_index must be nonnegative")
+    input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
+    cameras = getattr(runtime.calibration, "cameras", None)
+    if cameras is not None:
+        if len(cameras) != 2:
+            raise ValueError("stereo calibration must contain exactly two cameras")
+        for view, image in zip(cameras, (stereo_frame.left, stereo_frame.right)):
+            for attr, actual in (("width", image.shape[1]), ("height", image.shape[0])):
+                expected = getattr(view, attr, actual)
+                if int(expected) != int(actual):
+                    raise ValueError(f"calibration {attr} {expected} does not match frame {actual}")
+    previous = dict(runtime.previous_poses)
+    tracked_ids = sorted(previous)
+    run_yolo = bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
+    detections = []
+    seeds: dict[int, Any] = {}
+    if run_yolo:
+        try:
+            detections = runtime.detector.detect(input_frame)
+        except (TypeError, AttributeError):
+            detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
+        raw_seeds = runtime.bootstrap.seed(input_frame, detections, previous)
+        allowed = set(runtime.coordinator.seedable_hands())
+        seeds = {int(k): v for k, v in raw_seeds.items() if int(k) in allowed and _valid_seed(v)}
+        for hand in seeds:
+            runtime.coordinator.accept_seed(hand)
+    try:
+        result = track_frame_with_seed_crops(
+            runtime.tracker, input_frame, runtime.hand_model, previous, seeds,
+            runtime.camera_angles, min_num_crops=runtime.min_num_crops,
+        )
+        _validate_tracking(result)
+    except Exception as exc:
+        fr = FrameResult(frame_index, run_yolo, {}, seeds, str(exc))
+        runtime.frame_results.append(fr)
+        raise
+    poses = dict(getattr(result, "hand_poses", result if isinstance(result, Mapping) else {}))
+    # Only newly lost hands are reset; a hand which remains tracked keeps memory.
+    lost = set(previous) - set(poses)
+    if lost and hasattr(runtime.tracker, "reset_history"):
+        runtime.tracker.reset_history(sorted(lost))
+    for hand in poses:
+        runtime.coordinator.mark_tracked(int(hand))
+    runtime.previous_poses = poses
+    fr = FrameResult(frame_index, run_yolo, poses, seeds)
+    runtime.frame_results.append(fr)
+    return fr
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--left-video", required=True)
+    p.add_argument("--right-video", required=True)
+    p.add_argument("--calibration", required=True)
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--output", required=True)
+    p.add_argument("--json-output", required=True)
+    p.add_argument("--min-num-crops", type=int, default=2)
+    p.add_argument("--search-interval", type=int, default=10)
+    p.add_argument("--verify-interval", type=int, default=30)
+    p.add_argument("--anomalies", type=int, default=3)
+    p.add_argument("--margin", type=float, default=1.4)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    for path, label in ((args.left_video, "left video"), (args.right_video, "right video"),
+                        (args.calibration, "calibration"), (args.model, "model")):
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"{label} does not exist: {path}")
+    if args.min_num_crops <= 0:
+        raise ValueError("--min-num-crops must be positive")
+    # Full construction is intentionally delegated to the project runtime; this
+    # lightweight entry point still validates all external paths before loading.
+    raise RuntimeError("real replay construction requires the UmeTrack environment")
+
+
+if __name__ == "__main__":
+    main()

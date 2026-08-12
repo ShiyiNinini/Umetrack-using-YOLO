@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from lib.realtime.capture import StereoVideoCapture
+from run_yolo_obb_umetrack_replay import ReplayRuntime, build_parser, process_frame
 
 
 class FakeVideoCapture:
@@ -119,6 +120,44 @@ class StereoVideoCaptureTests(unittest.TestCase):
 
         self.assertTrue(left.released)
         self.assertTrue(right.released)
+
+
+class ReplayRuntimeTests(unittest.TestCase):
+    class Coordinator:
+        def __init__(self): self.calls = []; self.states = {0: "absent", 1: "absent"}
+        def should_detect(self, index, tracked): self.calls.append((index, tracked)); return index == 0
+        def seedable_hands(self): return {0, 1}
+        def accept_seed(self, hand): self.states[hand] = "tracking"
+        def mark_tracked(self, hand): self.states[hand] = "tracking"
+
+    class Tracker:
+        def __init__(self): self.gen_calls = 0; self.track_calls = 0; self.reset_calls = []
+        def gen_crop_cameras(self, cameras, angles, model, poses, min_num_crops):
+            self.gen_calls += 1
+            return {h: {0: object(), 1: object()} for h in poses}
+        def track_frame(self, frame, model, crops):
+            self.track_calls += 1
+            return type("R", (), {"hand_poses": dict(crops)})()
+        def reset_history(self, hands): self.reset_calls.append(hands)
+
+    def runtime(self, detector, bootstrap):
+        return ReplayRuntime(detector, bootstrap, self.Coordinator(), self.Tracker(), object(), object(), lambda f, c: f)
+
+    def test_parser_defaults(self):
+        args = build_parser().parse_args(["--left-video", "l", "--right-video", "r", "--calibration", "c", "--output", "o", "--json-output", "j"])
+        self.assertEqual(args.model, "/Users/nishiyi/Documents/FYP/best.pt")
+        self.assertEqual((args.min_num_crops, args.search_interval, args.verify_interval, args.anomalies, args.margin), (2, 10, 30, 3, 1.4))
+
+    def test_yolo_runs_once_then_not_on_unscheduled_frame(self):
+        detector = type("D", (), {"calls": 0, "detect": lambda s, f: setattr(s, "calls", s.calls + 1) or []})()
+        bootstrap = type("B", (), {"seed": lambda s, f, d, p: {}})()
+        runtime = self.runtime(detector, bootstrap)
+        view = type("V", (), {"camera": object(), "camera_angle": 0.0})()
+        frame = type("F", (), {"left": np.zeros((800, 848), np.uint8), "right": np.zeros((800, 848), np.uint8), "views": [view, view]})()
+        process_frame(runtime, 0, frame)
+        process_frame(runtime, 1, frame)
+        self.assertEqual(detector.calls, 1)
+        self.assertEqual(runtime.tracker.track_calls, 2)
 
     def test_reports_exact_frame_when_right_side_ends_early(self):
         image = np.zeros((800, 848), dtype=np.uint8)
