@@ -229,10 +229,11 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     lost = set(previous) - set(poses)
     if lost and hasattr(runtime.tracker, "reset_history"):
         runtime.tracker.reset_history(sorted(lost))
+    for hand in lost:
+        if hasattr(runtime.coordinator, "mark_absent"):
+            runtime.coordinator.mark_absent(int(hand))
     current_obbs = _associate_current_obbs(runtime, detections, previous) if run_yolo else {}
     used_association = bool(current_obbs)
-    if run_yolo and not current_obbs:
-        current_obbs = {int(hand): dict(getattr(seed, "detections", {})) for hand, seed in seeds.items()}
     runtime.projection_observations = _build_projection_observations(runtime, poses, current_obbs, stereo_frame)
     for hand, observation in runtime.projection_observations.items():
         consistency = observation.get("depth_consistency")
@@ -247,15 +248,13 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             observation = runtime.projection_observations[hand]
             if set(observation.get("obbs", {})) != {0, 1}:
                 raise ValueError(f"seeded hand {hand} missing stereo OBB observations")
-            if used_association:
-                measurement = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
-            else:
-                measurement = None
-            if measurement is not None and not measurement.valid:
+            if not used_association:
+                raise ValueError(f"seeded hand {hand} missing stereo OBB association")
+            measurement = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
+            if not measurement.valid:
                 raise ValueError(f"seeded hand {hand} failed OBB verification: {measurement.reason}")
     decisions: dict[int, dict[str, Any]] = {}
     for hand in poses:
-        runtime.coordinator.mark_tracked(int(hand))
         # Watchdog observations are meaningful only on detector verification
         # frames; tracking-only frames must not advance anomaly streaks.
         if run_yolo and runtime.watchdog_fn is not None:
@@ -264,6 +263,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             decisions[int(hand)] = {"valid": bool(valid), "reason": str(reason)}
             if hasattr(runtime.coordinator, "observe"):
                 runtime.coordinator.observe(int(hand), bool(valid), "ok" if valid else str(reason))
+        else:
+            state = getattr(runtime.coordinator, "get_state", lambda _h: HandLifecycle.TRACKING)(int(hand))
+            if str(state).lower() in ("absent", "detecting", "handlifecycle.absent", "handlifecycle.detecting"):
+                runtime.coordinator.mark_tracked(int(hand))
     runtime.previous_poses = poses
     fr = FrameResult(frame_index, run_yolo, poses, seeds, detections,
                      {"hands": {str(h): {"tracked": h in poses,
@@ -335,12 +338,15 @@ def main(argv: list[str] | None = None) -> int:
     capture = writer = records = None
     try:
         capture = StereoVideoCapture(args.left_video, args.right_video)
-        writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*"mp4v"),
-                                 float(getattr(capture, "_fps", 30.0)), (1696, 800))
-        if not writer.isOpened():
-            raise RuntimeError(f"Could not open output video {args.output}")
         records = Path(args.json_output).open("w", encoding="utf-8")
         for index, frame in enumerate(capture.frames()):
+            if writer is None:
+                writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*"mp4v"),
+                                         float(getattr(capture, "_fps", 30.0)),
+                                         (int(frame.left.shape[1] + frame.right.shape[1]),
+                                          int(frame.left.shape[0])))
+                if not writer.isOpened():
+                    raise RuntimeError(f"Could not open output video {args.output}")
             result = process_frame(runtime, index, frame)
             from lib.realtime.overlay import render_yolo_detections
             views = render_yolo_detections([frame.left, frame.right], result.detections,

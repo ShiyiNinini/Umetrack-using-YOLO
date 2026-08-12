@@ -297,7 +297,9 @@ class ReplayMatrixTests(unittest.TestCase):
         for initial, joined in [({0: self.pose()}, {0: self.pose(), 1: self.pose()}), ({1: self.pose()}, {0: self.pose(), 1: self.pose()})]:
             outputs = [initial, joined]
             seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4,2)), 1: np.zeros((4,2))}})()
-            rt = self.runtime(outputs, {1: seed} if 1 not in initial else {0: seed})
+            # This matrix test exercises tracker continuity; seed validation is
+            # covered by the dedicated watchdog tests below.
+            rt = self.runtime(outputs, {})
             # no calibrated projection for object crop fakes: verify tracking call contract only
             rt.calibration = self.Cal(); rt.coordinator.states = {0: "tracking" if 0 in initial else "absent", 1: "tracking" if 1 in initial else "absent"}
             rt.coordinator.should_detect = lambda i, tracked: i == 1
@@ -355,6 +357,8 @@ class ReplayMatrixTests(unittest.TestCase):
             fake_tracker = types.ModuleType("lib.tracker.tracker"); fake_tracker.HandTracker = type("HT", (), {"_input_size": (256, 256), "__init__": lambda s,*a: None}); fake_tracker.HandTrackerOpts = type("HO", (), {})
             fake_loader = types.ModuleType("lib.models.model_loader"); fake_loader.load_pretrained_model = lambda p: object()
             fake_overlay = types.ModuleType("lib.realtime.overlay"); fake_overlay.render_yolo_detections = lambda imgs, d, detection_frame=False: imgs
+            import lib.tracker as tracker_package
+            tracker_package.tracker = fake_tracker
             with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt, "lib.tracker.tracker": fake_tracker, "lib.models.model_loader": fake_loader, "lib.realtime.overlay": fake_overlay}), patch.object(replay, "StereoVideoCapture", Capture), patch.object(replay.cv2, "VideoWriter", Writer), \
                  patch.object(replay, "process_frame", return_value=result), patch("pathlib.Path.open", return_value=Records()), patch("lib.realtime.calibration.load_stereo_calibration", return_value=type("C", (), {"camera_angles": [0., 0.]})()), \
                  patch.object(replay, "YoloObbDetector", return_value=object()), \
@@ -385,6 +389,8 @@ class ReplayMatrixTests(unittest.TestCase):
             fake_loader = types.ModuleType("lib.models.model_loader"); fake_loader.load_pretrained_model = lambda p: object()
             records = type("Records", (), {"closed": False, "write": lambda s, v: None, "close": lambda s: setattr(s, "closed", True)})()
             fake_overlay = types.ModuleType("lib.realtime.overlay"); fake_overlay.render_yolo_detections = lambda imgs, d, detection_frame=False: imgs
+            import lib.tracker as tracker_package
+            tracker_package.tracker = fake_tracker
             with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt, "lib.tracker.tracker": fake_tracker, "lib.models.model_loader": fake_loader, "lib.realtime.overlay": fake_overlay}), patch.object(replay, "StereoVideoCapture", Capture), patch.object(replay.cv2, "VideoWriter", Writer), patch("pathlib.Path.open", return_value=records), patch.object(replay, "process_frame", side_effect=RuntimeError("boom")), \
                  patch("lib.realtime.calibration.load_stereo_calibration", return_value=type("C", (), {"camera_angles": [0., 0.]})()), patch.object(replay, "YoloObbDetector", return_value=object()), patch.object(replay, "YoloStereoBootstrap", return_value=object()), patch("lib.tracker.tracker.HandTracker"):
                 with self.assertRaisesRegex(RuntimeError, "boom"): replay.main(["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(out), "--json-output", str(js)])
@@ -441,6 +447,73 @@ class ReplayMatrixTests(unittest.TestCase):
             obbs = replay._associate_current_obbs(rt, [[left], [right]], {})
         measurement = evaluate_watchdog({0: good, 1: good}, {v: d.corners for v, d in obbs[0].items()}, image_size={0: (848,800), 1: (848,800)})
         self.assertTrue(measurement.valid)
+
+    def test_invalid_detector_verifications_accumulate_until_recovering(self):
+        from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+        outputs = [{0: self.pose()}, {0: self.pose()}, {0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.coordinator = YoloTrackingCoordinator(search_interval=1, verify_interval=1, max_anomalies=3)
+        rt.calibration = self.Cal()
+        rt.watchdog_fn = lambda _d, _o, _f: (False, "iou_below_threshold")
+        for index in range(3):
+            process_frame(rt, index, self.frame())
+        self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
+        self.assertEqual(rt.coordinator.anomaly_streaks[0], 3)
+
+    def test_lost_hand_becomes_seedable_without_resetting_other_hand(self):
+        from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+        outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.coordinator = YoloTrackingCoordinator(search_interval=1, verify_interval=1, max_anomalies=3)
+        rt.calibration = object()
+        process_frame(rt, 0, self.frame())
+        process_frame(rt, 1, self.frame())
+        self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.TRACKING)
+        self.assertEqual(rt.coordinator.get_state(1), HandLifecycle.ABSENT)
+        self.assertIn(1, rt.coordinator.seedable_hands())
+        self.assertNotIn(0, rt.coordinator.seedable_hands())
+
+    def test_empty_association_does_not_accept_unverified_seed(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()},
+                               "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = self.Cal()
+        rt.coordinator.states[0] = "absent"
+        rt.watchdog_fn = lambda _d, _o, _f: (True, "ok")
+        with self.assertRaisesRegex(ValueError, "stereo OBB"):
+            process_frame(rt, 0, self.frame())
+
+    def test_main_writer_uses_actual_stereo_dimensions(self):
+        import run_yolo_obb_umetrack_replay as replay
+        class Capture:
+            instances = []
+            def __init__(self, *a): self._fps = 30.; self.closed = False; Capture.instances.append(self)
+            def frames(self):
+                im = np.zeros((600, 700), np.uint8)
+                return iter([type("F", (), {"left": im, "right": im})()])
+            def close(self): self.closed = True
+        class Writer:
+            instances = []
+            def __init__(self, *a): self.args = a; self.released = False; Writer.instances.append(self)
+            def isOpened(self): return True
+            def write(self, image): self.image_shape = image.shape
+            def release(self): self.released = True
+        result = type("R", (), {"detections": [], "detection_ran": False, "to_jsonable": lambda s: {"ok": 1}})()
+        class Records:
+            def write(self, value): pass
+            def close(self): pass
+        with tempfile.TemporaryDirectory() as td:
+            paths = [Path(td) / n for n in ("left", "right", "cal", "model")]
+            for p in paths: p.touch()
+            fake_rt = types.ModuleType("run_realtime_stereo"); fake_rt.input_frame_from_stereo = lambda f, c: f; fake_rt.load_generic_hand_model = lambda root: object()
+            fake_tracker = types.ModuleType("lib.tracker.tracker"); fake_tracker.HandTracker = type("HT", (), {"_input_size": (256, 256), "__init__": lambda s,*a: None}); fake_tracker.HandTrackerOpts = type("HO", (), {})
+            fake_loader = types.ModuleType("lib.models.model_loader"); fake_loader.load_pretrained_model = lambda p: object()
+            fake_overlay = types.ModuleType("lib.realtime.overlay"); fake_overlay.render_yolo_detections = lambda imgs, d, detection_frame=False: imgs
+            import lib.tracker as tracker_package
+            tracker_package.tracker = fake_tracker
+            with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt, "lib.tracker.tracker": fake_tracker, "lib.models.model_loader": fake_loader, "lib.realtime.overlay": fake_overlay}), patch.object(replay, "StereoVideoCapture", Capture), patch.object(replay.cv2, "VideoWriter", Writer), patch.object(replay, "process_frame", return_value=result), patch("pathlib.Path.open", return_value=Records()), patch("lib.realtime.calibration.load_stereo_calibration", return_value=type("C", (), {"camera_angles": [0., 0.]})()), patch.object(replay, "YoloObbDetector", return_value=object()), patch.object(replay, "YoloStereoBootstrap", return_value=object()), patch("lib.tracker.tracker.HandTracker"):
+                replay.main(["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(Path(td)/"out.mp4"), "--json-output", str(Path(td)/"out.jsonl")])
+        self.assertEqual(Writer.instances[-1].args[-1], (1400, 600))
 
 
 if __name__ == "__main__":
