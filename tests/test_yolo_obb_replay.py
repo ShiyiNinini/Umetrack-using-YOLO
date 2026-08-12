@@ -351,7 +351,7 @@ class ReplayMatrixTests(unittest.TestCase):
             for p in paths: p.touch()
             out, js = Path(td) / "out.mp4", Path(td) / "out.jsonl"
             fake_rt = types.ModuleType("run_realtime_stereo"); fake_rt.input_frame_from_stereo = lambda f, c: f; fake_rt.load_generic_hand_model = lambda root: object()
-            fake_tracker = types.ModuleType("lib.tracker.tracker"); fake_tracker.HandTracker = type("HT", (), {"__init__": lambda s,*a: None}); fake_tracker.HandTrackerOpts = type("HO", (), {})
+            fake_tracker = types.ModuleType("lib.tracker.tracker"); fake_tracker.HandTracker = type("HT", (), {"_input_size": (256, 256), "__init__": lambda s,*a: None}); fake_tracker.HandTrackerOpts = type("HO", (), {})
             fake_loader = types.ModuleType("lib.models.model_loader"); fake_loader.load_pretrained_model = lambda p: object()
             fake_overlay = types.ModuleType("lib.realtime.overlay"); fake_overlay.render_yolo_detections = lambda imgs, d, detection_frame=False: imgs
             with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt, "lib.tracker.tracker": fake_tracker, "lib.models.model_loader": fake_loader, "lib.realtime.overlay": fake_overlay}), patch.object(replay, "StereoVideoCapture", Capture), patch.object(replay.cv2, "VideoWriter", Writer), \
@@ -380,7 +380,7 @@ class ReplayMatrixTests(unittest.TestCase):
             for p in paths: p.touch()
             out, js = Path(td) / "out.mp4", Path(td) / "out.jsonl"
             fake_rt = types.ModuleType("run_realtime_stereo"); fake_rt.input_frame_from_stereo = lambda f, c: f; fake_rt.load_generic_hand_model = lambda root: object()
-            fake_tracker = types.ModuleType("lib.tracker.tracker"); fake_tracker.HandTracker = type("HT", (), {"__init__": lambda s,*a: None}); fake_tracker.HandTrackerOpts = type("HO", (), {})
+            fake_tracker = types.ModuleType("lib.tracker.tracker"); fake_tracker.HandTracker = type("HT", (), {"_input_size": (256, 256), "__init__": lambda s,*a: None}); fake_tracker.HandTrackerOpts = type("HO", (), {})
             fake_loader = types.ModuleType("lib.models.model_loader"); fake_loader.load_pretrained_model = lambda p: object()
             records = type("Records", (), {"closed": False, "write": lambda s, v: None, "close": lambda s: setattr(s, "closed", True)})()
             fake_overlay = types.ModuleType("lib.realtime.overlay"); fake_overlay.render_yolo_detections = lambda imgs, d, detection_frame=False: imgs
