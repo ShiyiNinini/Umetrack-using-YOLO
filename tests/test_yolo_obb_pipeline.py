@@ -163,7 +163,7 @@ class YoloObbPipelineTests(unittest.TestCase):
 
     def test_crop_camera_supports_near_edge_obb_and_actual_warp(self):
         source = self._source_camera()
-        corners = np.array([[2, 40], [60, 30], [70, 110], [5, 120]])
+        corners = np.array([[100, 300], [160, 290], [170, 370], [105, 380]])
 
         crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.2)
         warped = _warp_image(
@@ -182,7 +182,15 @@ class YoloObbPipelineTests(unittest.TestCase):
             with self.subTest(hand_index=hand_index):
                 with self.assertRaisesRegex(ValueError, "hand_index"):
                     crop_camera_from_obb(source, corners, (96, 96), hand_index, 0.0)
-        for output_size in ((96,), (96, True), (96.0, 96), (0, 96), (96, "96")):
+        for output_size in (
+            [96, 96],
+            np.array([96, 96]),
+            (96,),
+            (96, True),
+            (96.0, 96),
+            (0, 96),
+            (96, "96"),
+        ):
             with self.subTest(output_size=output_size):
                 with self.assertRaisesRegex(ValueError, "output_size"):
                     crop_camera_from_obb(source, corners, output_size, 0, 0.0)
@@ -196,11 +204,21 @@ class YoloObbPipelineTests(unittest.TestCase):
             height = 800
             camera_to_world_xf = np.eye(4)
 
-            def window_to_eye(self, _samples):
-                return np.zeros((9, 3))
+            def __init__(self, rays):
+                self.rays = rays
 
-        with self.assertRaisesRegex(ValueError, "rays|forward"):
-            crop_camera_from_obb(BadRayCamera(), corners, (96, 96), 0, 0.0)
+            def window_to_eye(self, _samples):
+                return self.rays
+
+        invalid_rays = [
+            np.zeros((9, 3)),
+            np.tile(np.array([0.0, 0.0, -1.0]), (9, 1)),
+            np.vstack((np.array([[0.0, 0.0, -1.0]]), np.tile(np.array([0.0, 0.0, 1.0]), (8, 1)))),
+        ]
+        for rays in invalid_rays:
+            with self.subTest(rays=rays):
+                with self.assertRaisesRegex(ValueError, "forward"):
+                    crop_camera_from_obb(BadRayCamera(rays), corners, (96, 96), 0, 0.0)
     def test_expected_names_are_the_exact_stereo_hand_contract(self):
         self.assertEqual(EXPECTED_NAMES, {0: "left_hand", 1: "right_hand"})
 

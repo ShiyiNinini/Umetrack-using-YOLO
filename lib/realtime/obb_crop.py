@@ -9,6 +9,7 @@ from lib.common.crop import gen_crop_parameters_from_points
 
 _DIRECTION_DISTANCE_MM = 1000.0
 _FIT_TOLERANCE_PX = 1e-6
+_FORWARD_Z_EPSILON = 1e-8
 
 
 def _positive_integral(value, name):
@@ -87,7 +88,7 @@ def sample_obb_boundary(corners, margin, width, height):
 
 
 def _output_size(output_size):
-    if isinstance(output_size, (str, bytes)):
+    if type(output_size) is not tuple:
         raise ValueError("output_size must contain exactly two positive integral values")
     try:
         if len(output_size) != 2:
@@ -148,6 +149,8 @@ def crop_camera_from_obb(
     ray_lengths = np.linalg.norm(rays, axis=1)
     if np.any(ray_lengths <= 1e-12):
         raise ValueError("source_camera calibrated rays cannot form a forward crop")
+    if np.any(rays[:, 2] <= _FORWARD_Z_EPSILON):
+        raise ValueError("source_camera calibrated rays must all face forward")
     rays = rays / ray_lengths[:, None]
 
     try:
