@@ -1049,6 +1049,116 @@ class YoloStereoBootstrapTests(unittest.TestCase):
 
         self.assertEqual(set(seeds), {1})
 
+    def test_seed_pipeline_merges_existing_and_new_hands_without_mutating_inputs(self):
+        from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
+
+        cameras, frame = self.make_stereo()
+        pose_crops = {0: {0: "pose0-left", 1: "pose0-right"}}
+        seed_crops = {1: {0: "seed1-left", 1: "seed1-right"}}
+
+        class Tracker:
+            def __init__(self):
+                self.gen_calls = []
+                self.track_calls = []
+
+            def gen_crop_cameras(self, *args, **kwargs):
+                self.gen_calls.append((args, kwargs))
+                return {0: dict(pose_crops[0])}
+
+            def track_frame(self, *args):
+                self.track_calls.append(args)
+                return "tracked"
+
+        tracker = Tracker()
+        result = track_frame_with_seed_crops(
+            tracker, frame, "hand-model", pose_crops, seed_crops, [0.0, 0.1]
+        )
+        self.assertEqual(result, "tracked")
+        self.assertEqual(len(tracker.gen_calls), 1)
+        self.assertEqual(len(tracker.track_calls), 1)
+        self.assertEqual(tracker.track_calls[0][2], {
+            0: {0: "pose0-left", 1: "pose0-right"},
+            1: {0: "seed1-left", 1: "seed1-right"},
+        })
+        self.assertEqual(seed_crops, {1: {0: "seed1-left", 1: "seed1-right"}})
+
+    def test_recovery_seed_overrides_only_same_established_hand(self):
+        from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
+
+        _, frame = self.make_stereo()
+        existing = {0: {0: "pose0", 1: "pose0b"}, 1: {0: "pose1", 1: "pose1b"}}
+        seeds = {0: {0: "recover0", 1: "recover0b"}}
+
+        class Tracker:
+            def gen_crop_cameras(self, *args, **kwargs):
+                return {hand: dict(crops) for hand, crops in existing.items()}
+
+            def track_frame(self, *args):
+                return args[2]
+
+        combined = track_frame_with_seed_crops(
+            Tracker(), frame, "model", {}, seeds, [0.0, 0.1]
+        )
+        self.assertEqual(combined[0], seeds[0])
+        self.assertEqual(combined[1], existing[1])
+
+    def test_seed_pipeline_rejects_insufficient_or_malformed_seed_maps(self):
+        from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
+
+        _, frame = self.make_stereo()
+
+        class Tracker:
+            def gen_crop_cameras(self, *args, **kwargs):
+                return {}
+
+            def track_frame(self, *args):
+                return None
+
+        bad_maps = ({0: {0: "only-one"}}, {0: {0: "a", 2: "bad"}}, {2: {0: "a", 1: "b"}})
+        for bad in bad_maps:
+            with self.subTest(seed_crops=bad):
+                with self.assertRaises(ValueError):
+                    track_frame_with_seed_crops(
+                        Tracker(), frame, "model", {}, bad, [0.0, 0.1]
+                    )
+
+    def test_seed_pipeline_no_seed_and_calibration_paths_call_once_and_propagate(self):
+        from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
+
+        _, frame = self.make_stereo()
+
+        class Tracker:
+            def __init__(self):
+                self.gen_count = 0
+                self.track_count = 0
+                self.cal_count = 0
+
+            def gen_crop_cameras(self, *args, **kwargs):
+                self.gen_count += 1
+                return {}
+
+            def track_frame(self, *args):
+                self.track_count += 1
+                raise RuntimeError("track failed")
+
+            def track_frame_and_calibrate_scale(self, *args):
+                self.cal_count += 1
+                return "calibrated"
+
+        tracker = Tracker()
+        with self.assertRaisesRegex(RuntimeError, "track failed"):
+            track_frame_with_seed_crops(
+                tracker, frame, "model", {}, None, [0.0, 0.1]
+            )
+        self.assertEqual((tracker.gen_count, tracker.track_count), (1, 1))
+        self.assertEqual(
+            track_frame_with_seed_crops(
+                tracker, frame, "model", {}, None, [0.0, 0.1], calibrate_scale=True
+            ),
+            "calibrated",
+        )
+        self.assertEqual(tracker.cal_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
