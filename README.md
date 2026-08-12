@@ -131,6 +131,34 @@ python run_realtime_stereo.py \
 
 Press `q` or `Esc` to close the preview window.
 
+### Export calibration and replay recorded T265 stereo videos
+
+Export the complete factory calibration while a T265 is connected. The
+exporter always uses the native fisheye image size (`848x800`) and writes a
+two-camera JSON file compatible with the offline replay loader. Existing files
+are protected; pass `--force` only when replacing one intentionally:
+
+```bash
+conda run -n umetrack python tools/export_t265_calibration.py \
+  --output /absolute/path/calibration.json
+```
+
+Replay synchronized stereo videos (both must be native `848x800` streams) with
+the YOLO-OBB model and the exported calibration:
+
+```bash
+conda run -n umetrack python run_yolo_obb_umetrack_replay.py \
+  --left-video /absolute/path/left.mp4 \
+  --right-video /absolute/path/right.mp4 \
+  --calibration /absolute/path/calibration.json \
+  --model /Users/nishiyi/Documents/FYP/best.pt \
+  --output /absolute/path/replay.mp4 \
+  --json-output /absolute/path/replay.jsonl
+```
+
+The replay output is an annotated side-by-side video plus per-frame JSONL
+diagnostics. The calibration exporter does not capture or save image frames.
+
 ### Realtime UmeTrack landmarks
 
 The realtime adapter reads T265 factory intrinsics and left-to-right
