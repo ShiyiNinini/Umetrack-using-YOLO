@@ -196,9 +196,11 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     run_yolo = bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
     detections = []
     seeds: dict[int, Any] = {}
+    bootstrap_failures: dict[str, Any] = {}
     if run_yolo:
         detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
         raw_seeds = runtime.bootstrap.seed(input_frame, detections, previous)
+        bootstrap_failures = _jsonable(getattr(runtime.bootstrap, "last_failures", {}))
         allowed = {h for h in runtime.coordinator.seedable_hands()
                    if str(getattr(runtime.coordinator, "get_state", lambda x: "absent")(h)).lower()
                    in ("absent", "recovering", "handlifecycle.absent", "handlifecycle.recovering")}
@@ -221,7 +223,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         if runtime.pose_validator is not None:
             runtime.pose_validator(result, input_frame)
     except Exception as exc:
-        fr = FrameResult(frame_index, run_yolo, {}, seeds, detections, {}, str(exc))
+        fr = FrameResult(frame_index, run_yolo, {}, seeds, detections,
+                         {"bootstrap_failures": bootstrap_failures}, str(exc))
         runtime.frame_results.append(fr)
         raise
     poses = dict(getattr(result, "hand_poses", result if isinstance(result, Mapping) else {}))
@@ -269,7 +272,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 runtime.coordinator.mark_tracked(int(hand))
     runtime.previous_poses = poses
     fr = FrameResult(frame_index, run_yolo, poses, seeds, detections,
-                     {"hands": {str(h): {"tracked": h in poses,
+                     {"bootstrap_failures": bootstrap_failures,
+                      "hands": {str(h): {"tracked": h in poses,
                                           "landmarks": (runtime.projection_observations.get(h) or {}).get("landmarks").tolist() if h in runtime.projection_observations else None,
                                           "raw": (runtime.projection_observations.get(h) or {}).get("projected"),
                                           "decision": decisions.get(h)} for h in (0, 1)}})

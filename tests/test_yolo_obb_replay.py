@@ -460,6 +460,19 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
         self.assertEqual(rt.coordinator.anomaly_streaks[0], 3)
 
+    def test_bootstrap_failures_are_exposed_as_json_native_diagnostics(self):
+        import json
+        class Bootstrap:
+            last_failures = {(3, 4): "invalid crop geometry"}
+            def seed(self, frame, detections, previous): return {}
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.bootstrap = Bootstrap()
+        rt.calibration = self.Cal()
+        result = process_frame(rt, 0, self.frame())
+        self.assertEqual(result.diagnostics["bootstrap_failures"]["(3, 4)"], "invalid crop geometry")
+        payload = json.loads(json.dumps(result.to_jsonable()))
+        self.assertIn("bootstrap_failures", payload["diagnostics"])
+
     def test_lost_hand_becomes_seedable_without_resetting_other_hand(self):
         from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
         outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]
