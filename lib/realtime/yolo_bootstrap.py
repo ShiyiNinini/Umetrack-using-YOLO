@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from itertools import combinations, permutations
 import math
 import numbers
+from types import MappingProxyType
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -44,11 +45,25 @@ class PairGeometry:
     handedness_disagreement_penalty: float
 
     def __post_init__(self):
-        point = np.asarray(self.world_point, dtype=np.float64).copy()
+        try:
+            point = np.asarray(self.world_point, dtype=np.float64).copy()
+        except (TypeError, ValueError) as error:
+            raise ValueError("world_point must be a finite numeric array") from error
         if point.shape != (3,):
             raise ValueError("world_point must have shape (3,)")
+        if not np.all(np.isfinite(point)):
+            raise ValueError("world_point must be finite")
         point.setflags(write=False)
         object.__setattr__(self, "world_point", point)
+        for name in (
+            "cost", "reprojection_error_px", "ray_separation_mm",
+            "log_diagonal_ratio", "vertical_center_difference",
+            "handedness_disagreement_penalty",
+        ):
+            value = _finite_real(getattr(self, name), name)
+            if value < 0.0:
+                raise ValueError("%s must be nonnegative" % name)
+            object.__setattr__(self, name, value)
 
     @property
     def score(self) -> float:
@@ -82,8 +97,28 @@ class YoloHandSeed:
         ):
             raise ValueError("hand_index must be exactly 0 or 1")
         object.__setattr__(self, "hand_index", int(self.hand_index))
-        object.__setattr__(self, "crop_cameras", dict(self.crop_cameras))
-        object.__setattr__(self, "detections", dict(self.detections))
+        if not isinstance(self.crop_cameras, Mapping) or not isinstance(self.detections, Mapping):
+            raise ValueError("crop_cameras and detections must be mappings")
+        expected = {0, 1}
+        for name, values in (("crop_cameras", self.crop_cameras), ("detections", self.detections)):
+            if any(isinstance(key, (bool, np.bool_)) or not isinstance(key, numbers.Integral) for key in values):
+                raise ValueError("%s keys must be exactly 0 and 1" % name)
+            if set(values) != expected:
+                raise ValueError("%s keys must be exactly 0 and 1" % name)
+        crops = {}
+        for view_index in (0, 1):
+            camera = self.crop_cameras[view_index]
+            if not isinstance(camera, PinholePlaneCameraModel):
+                raise ValueError("crop_cameras values must be PinholePlaneCameraModel")
+            crops[view_index] = camera
+        detections = {}
+        for view_index in (0, 1):
+            detection = self.detections[view_index]
+            if not isinstance(detection, ObbDetection) or detection.view_index != view_index:
+                raise ValueError("detections values must match view indices 0 and 1")
+            detections[view_index] = detection
+        object.__setattr__(self, "crop_cameras", MappingProxyType(crops))
+        object.__setattr__(self, "detections", MappingProxyType(detections))
         score = _finite_real(self.association_score, "association_score")
         object.__setattr__(self, "association_score", score)
 
@@ -372,13 +407,17 @@ def _previous_wrist_points(previous_poses) -> Dict[int, np.ndarray]:
         raise ValueError("previous_poses must be a mapping")
     points = {}
     for hand_index, pose in previous_poses.items():
-        if isinstance(hand_index, (bool, np.bool_)) or hand_index not in (0, 1):
+        if (
+            isinstance(hand_index, (bool, np.bool_))
+            or not isinstance(hand_index, numbers.Integral)
+            or hand_index not in (0, 1)
+        ):
             raise ValueError("previous_poses keys must be hand indices 0 or 1")
         try:
             wrist_xform = np.asarray(pose.wrist_xform, dtype=np.float64)
         except (AttributeError, TypeError, ValueError) as error:
             raise ValueError("previous poses must provide wrist_xform") from error
-        if wrist_xform.shape != (4, 4) or not np.all(np.isfinite(wrist_xform[:3, 3])):
+        if wrist_xform.shape != (4, 4) or not np.all(np.isfinite(wrist_xform)):
             raise ValueError("previous wrist_xform must be finite with shape (4, 4)")
         points[int(hand_index)] = wrist_xform[:3, 3].copy()
     return points

@@ -759,6 +759,28 @@ class YoloStereoBootstrapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             measurement.world_point[0] = 999.0
 
+    def test_pair_geometry_direct_contract_is_finite_nonnegative_and_defensive(self):
+        from lib.realtime.yolo_bootstrap import PairGeometry
+
+        point = np.array([1.0, 2.0, 3.0])
+        geometry = PairGeometry(point, 1, 2, 3, 4, 5, 6)
+        self.assertEqual(geometry.world_point.dtype, np.float64)
+        self.assertEqual(geometry.cost, 1.0)
+        point[0] = 99
+        self.assertEqual(geometry.world_point[0], 1.0)
+        for field in ("cost", "reprojection_error_px", "ray_separation_mm",
+                      "log_diagonal_ratio", "vertical_center_difference",
+                      "handedness_disagreement_penalty"):
+            for value in (True, np.nan, np.inf, -1.0, "bad"):
+                kwargs = dict(world_point=[1, 2, 3], cost=1, reprojection_error_px=1,
+                              ray_separation_mm=1, log_diagonal_ratio=1,
+                              vertical_center_difference=1,
+                              handedness_disagreement_penalty=1)
+                kwargs[field] = value
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        PairGeometry(**kwargs)
+
     def test_single_stereo_hand_seeds_without_waiting_for_two(self):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 
@@ -976,17 +998,45 @@ class YoloStereoBootstrapTests(unittest.TestCase):
             [first[index].detections[0].center[0] for index in sorted(first)],
             [second[index].detections[0].center[0] for index in sorted(second)],
         )
-        crop_input = {0: first[0].crop_cameras[0]}
-        detection_input = {0: first[0].detections[0]}
+        crop_input = dict(first[0].crop_cameras)
+        detection_input = dict(first[0].detections)
         copied = YoloHandSeed(0, crop_input, detection_input, 1.0)
         crop_input.clear()
         detection_input.clear()
-        self.assertEqual(set(copied.crop_cameras), {0})
-        self.assertEqual(set(copied.detections), {0})
+        self.assertEqual(set(copied.crop_cameras), {0, 1})
+        self.assertEqual(set(copied.detections), {0, 1})
+        with self.assertRaises(TypeError):
+            copied.crop_cameras[0] = first[0].crop_cameras[0]
+        with self.assertRaises(TypeError):
+            copied.detections[0] = first[0].detections[0]
         for invalid_hand_index in (True, 0.0, -1, 2, "0"):
             with self.subTest(invalid_hand_index=invalid_hand_index):
                 with self.assertRaisesRegex(ValueError, "hand_index"):
                     YoloHandSeed(invalid_hand_index, {}, {}, 1.0)
+
+        valid_camera = first[0].crop_cameras
+        valid_detection = first[0].detections
+        for bad_crops, bad_detections in (
+            ({}, valid_detection),
+            ({0: valid_camera[0], 1: valid_camera[1], 2: valid_camera[0]}, valid_detection),
+            ({0: None, 1: valid_camera[1]}, valid_detection),
+            (valid_camera, {}),
+            (valid_camera, {0: valid_detection[0], 1: valid_detection[0]}),
+        ):
+            with self.assertRaises(ValueError):
+                YoloHandSeed(0, bad_crops, bad_detections, 1.0)
+
+    def test_previous_pose_keys_and_transforms_are_exact(self):
+        from lib.realtime.yolo_bootstrap import _previous_wrist_points
+        valid = self.pose_at([0.0, 0.0, 450.0])
+        for key in (0.0, True, "0", 2):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    _previous_wrist_points({key: valid})
+        for matrix in (np.zeros((3, 3)), np.full((4, 4), np.inf), np.array([[np.nan] * 4] * 4)):
+            bad = types.SimpleNamespace(wrist_xform=matrix)
+            with self.assertRaises(ValueError):
+                _previous_wrist_points({0: bad})
 
     def test_far_new_hand_uses_missing_identity_instead_of_established_class_match(self):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
