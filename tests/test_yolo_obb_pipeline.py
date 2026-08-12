@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+import lib.realtime.obb_crop as obb_crop
 from lib.realtime.yolo_obb import (
     EXPECTED_NAMES,
     ObbDetection,
@@ -76,6 +77,118 @@ class YoloObbPipelineTests(unittest.TestCase):
             camera_to_world_xf=transform,
         )
 
+    def _dense_visible_boundary(self, source, corners, margin, samples_per_edge=257):
+        polygon = obb_crop.clip_expanded_obb_polygon(
+            corners, margin, source.width, source.height
+        )
+        samples = np.concatenate(
+            [
+                start + (end - start) * np.linspace(0.0, 1.0, samples_per_edge)[:, None]
+                for start, end in zip(polygon, np.roll(polygon, -1, axis=0))
+            ]
+        )
+        rays = source.window_to_eye(samples)
+        return samples[rays[:, 2] > 1e-4]
+
+    def _assert_crop_contains_source_pixels(self, source, crop, pixels):
+        rays = source.window_to_eye(pixels)
+        points = source.eye_to_world(rays * 1000.0)
+        projected = crop.eye_to_window(crop.world_to_eye(points))
+        self.assertTrue(np.all(np.isfinite(projected)))
+        self.assertGreaterEqual(projected[:, 0].min(), -1e-4)
+        self.assertLessEqual(projected[:, 0].max(), crop.width - 1.0 + 1e-4)
+        self.assertGreaterEqual(projected[:, 1].min(), -1e-4)
+        self.assertLessEqual(projected[:, 1].max(), crop.height - 1.0 + 1e-4)
+
+    def test_crop_camera_contains_dense_curved_kb4_boundary(self):
+        source = self._source_camera()
+        corners = np.array(
+            [
+                [417.7716664499849, 231.70570637966932],
+                [438.07057332153073, 45.11069600479571],
+                [581.0619175897169, 60.6661386444769],
+                [560.7630107181711, 247.2611490193505],
+            ]
+        )
+
+        crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0)
+        dense = self._dense_visible_boundary(source, corners, 1.4)
+
+        self._assert_crop_contains_source_pixels(source, crop, dense)
+
+    def test_clips_expanded_polygon_at_image_edges_and_fits_all_visible_boundary(self):
+        source = self._source_camera()
+        corners = np.array([[-100.0, 330.0], [300.0, 150.0], [300.0, 650.0], [-100.0, 470.0]])
+
+        polygon = obb_crop.clip_expanded_obb_polygon(corners, 1.0, source.width, source.height)
+        crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0, margin=1.0)
+
+        self.assertGreaterEqual(len(polygon), 4)
+        self.assertTrue(np.any(np.all(np.isclose(polygon, [0.0, 285.0]), axis=1)))
+        self.assertTrue(np.any(np.all(np.isclose(polygon, [0.0, 515.0]), axis=1)))
+        self._assert_crop_contains_source_pixels(
+            source, crop, self._dense_visible_boundary(source, corners, 1.0)
+        )
+
+    def test_truncates_back_facing_margin_without_rejecting_visible_original_obb(self):
+        source = self._source_camera()
+        corners = np.array([[100.0, 250.0], [220.0, 250.0], [220.0, 370.0], [100.0, 370.0]])
+        expanded = corners.mean(axis=0) + 2.4 * (corners - corners.mean(axis=0))
+
+        self.assertGreater(source.window_to_eye(corners)[:, 2].min(), 1e-4)
+        self.assertLess(source.window_to_eye(expanded)[:, 2].min(), 0.0)
+        crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0, margin=2.4)
+
+        self._assert_crop_contains_source_pixels(
+            source, crop, self._dense_visible_boundary(source, corners, 2.4)
+        )
+
+    def test_crop_accepts_mostly_outside_visible_intersection_and_rejects_empty_clip(self):
+        source = self._source_camera()
+        visible = np.array([[-180.0, 350.0], [140.0, 300.0], [120.0, 500.0], [-180.0, 550.0]])
+        outside = np.array([[-220.0, 300.0], [-100.0, 300.0], [-100.0, 500.0], [-220.0, 500.0]])
+
+        crop = crop_camera_from_obb(source, visible, (96, 96), 0, 0.0)
+
+        self._assert_crop_contains_source_pixels(
+            source, crop, self._dense_visible_boundary(source, visible, 1.4)
+        )
+        with self.assertRaisesRegex(ValueError, "clip|span|area|polygon"):
+            crop_camera_from_obb(source, outside, (96, 96), 0, 0.0)
+
+    def test_crop_preserves_rotated_source_center_and_warps_nonblack_content(self):
+        source = self._source_camera()
+        angle = 0.35
+        source.camera_to_world_xf[:3, :3] = np.array(
+            [[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]]
+        )
+        corners = np.array([[320.0, 300.0], [470.0, 310.0], [460.0, 450.0], [310.0, 440.0]])
+
+        crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0)
+        warped = _warp_image(
+            source, crop, np.tile(np.arange(source.width, dtype=np.uint8), (source.height, 1))
+        )
+
+        np.testing.assert_allclose(crop.camera_to_world_xf[:3, 3], source.camera_to_world_xf[:3, 3])
+        self.assertGreater(np.count_nonzero(warped), warped.size // 2)
+
+    def test_crop_dense_boundary_property_for_deterministic_edge_obbs(self):
+        source = self._source_camera()
+        rng = np.random.default_rng(20260813)
+        cases = []
+        for center in ((180.0, 320.0), (300.0, 180.0), (500.0, 320.0), (660.0, 510.0)):
+            width, height = rng.uniform(55.0, 100.0, 2)
+            angle = rng.uniform(-0.8, 0.8)
+            box = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) * (width, height)
+            rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+            cases.append(box @ rotation.T + center)
+        for corners in cases:
+            with self.subTest(corners=corners):
+                crop = crop_camera_from_obb(source, corners, (96, 96), 0, 0.0)
+                self._assert_crop_contains_source_pixels(
+                    source, crop, self._dense_visible_boundary(source, corners, 1.4)
+                )
+
     def test_samples_expanded_obb_corners_midpoints_and_center_in_order(self):
         corners = np.array([[400, 360], [440, 360], [440, 400], [400, 400]])
 
@@ -107,7 +220,7 @@ class YoloObbPipelineTests(unittest.TestCase):
             with self.subTest(corners=corners):
                 with self.assertRaisesRegex(ValueError, "corners|quadrilateral"):
                     sample_obb_boundary(corners, 1.4, 848, 800)
-        for margin in (True, "bad", np.nan, np.inf, 0, -1):
+        for margin in (True, "bad", np.nan, np.inf, 0.99, 0, -1):
             with self.subTest(margin=margin):
                 with self.assertRaisesRegex(ValueError, "margin"):
                     sample_obb_boundary(valid, margin, 848, 800)
@@ -115,7 +228,7 @@ class YoloObbPipelineTests(unittest.TestCase):
             with self.subTest(width=width, height=height):
                 with self.assertRaisesRegex(ValueError, "width|height"):
                     sample_obb_boundary(valid, 1.4, width, height)
-        with self.assertRaisesRegex(ValueError, "span|degenerate|collapsed"):
+        with self.assertRaisesRegex(ValueError, "clip|span|degenerate|collapsed|intersection"):
             sample_obb_boundary(np.array([[-20, -20], [-10, -20], [-10, -10], [-20, -10]]), 1.4, 848, 800)
 
     def test_sampling_clamps_near_edge_without_collapsing(self):
@@ -207,13 +320,12 @@ class YoloObbPipelineTests(unittest.TestCase):
             def __init__(self, rays):
                 self.rays = rays
 
-            def window_to_eye(self, _samples):
-                return self.rays
+            def window_to_eye(self, samples):
+                return np.tile(self.rays[0], (len(samples), 1))
 
         invalid_rays = [
             np.zeros((9, 3)),
             np.tile(np.array([0.0, 0.0, -1.0]), (9, 1)),
-            np.vstack((np.array([[0.0, 0.0, -1.0]]), np.tile(np.array([0.0, 0.0, 1.0]), (8, 1)))),
         ]
         for rays in invalid_rays:
             with self.subTest(rays=rays):
