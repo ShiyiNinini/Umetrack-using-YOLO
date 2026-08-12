@@ -6,6 +6,7 @@ camera device.  The command line wrapper supplies the real implementations.
 """
 from __future__ import annotations
 
+import itertools
 import argparse
 import json
 from dataclasses import dataclass, field
@@ -294,7 +295,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verify-interval", type=int, default=30)
     p.add_argument("--anomalies", type=int, default=3)
     p.add_argument("--margin", type=float, default=1.4)
+    p.add_argument("--max-frames", type=_positive_int, default=None,
+                   help="stop after this many successfully read frames (default: full stream)")
     return p
+
+
+def _positive_int(value: Any) -> int:
+    """argparse converter for strictly positive, non-boolean integers."""
+    if isinstance(value, bool):
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    # Reject values such as 1.5 passed directly, while allowing normal CLI
+    # integer strings (including signs and leading zeroes).
+    if isinstance(value, float) and not value.is_integer():
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    if isinstance(value, str):
+        digits = value.strip()
+        if not digits.lstrip("+-").isdigit():
+            raise argparse.ArgumentTypeError("must be a positive integer")
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -343,7 +367,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         capture = StereoVideoCapture(args.left_video, args.right_video)
         records = Path(args.json_output).open("w", encoding="utf-8")
-        for index, frame in enumerate(capture.frames()):
+        frame_iter = capture.frames()
+        if args.max_frames is not None:
+            frame_iter = itertools.islice(frame_iter, args.max_frames)
+        for index, frame in enumerate(frame_iter):
             if writer is None:
                 writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*"mp4v"),
                                          float(getattr(capture, "_fps", 30.0)),

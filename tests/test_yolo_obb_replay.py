@@ -149,6 +149,15 @@ class ReplayRuntimeTests(unittest.TestCase):
         args = build_parser().parse_args(["--left-video", "l", "--right-video", "r", "--calibration", "c", "--output", "o", "--json-output", "j"])
         self.assertEqual(args.model, str(Path(__file__).resolve().parents[1] / "best.pt"))
         self.assertEqual((args.min_num_crops, args.search_interval, args.verify_interval, args.anomalies, args.margin), (2, 10, 30, 3, 1.4))
+        self.assertIsNone(args.max_frames)
+
+    def test_parser_max_frames_requires_positive_integer(self):
+        base = ["--left-video", "l", "--right-video", "r", "--calibration", "c", "--output", "o", "--json-output", "j"]
+        self.assertEqual(build_parser().parse_args(base + ["--max-frames", "4"]).max_frames, 4)
+        for value in ("0", "-1", "1.5", "nope"):
+            with self.subTest(value=value):
+                with self.assertRaises(SystemExit):
+                    build_parser().parse_args(base + ["--max-frames", value])
 
     def test_yolo_runs_once_then_not_on_unscheduled_frame(self):
         detector = type("D", (), {"calls": 0, "detect": lambda s, f: setattr(s, "calls", s.calls + 1) or []})()
@@ -331,8 +340,11 @@ class ReplayMatrixTests(unittest.TestCase):
         import run_yolo_obb_umetrack_replay as replay
         class Capture:
             instances = []
-            def __init__(self, *a): self._fps = 30.0; self.closed = False
-            def frames(self): return iter([self.frame(), self.frame()])
+            def __init__(self, *a): self._fps = 30.0; self.closed = False; self.reads = 0
+            def frames(self):
+                for _ in range(2):
+                    self.reads += 1
+                    yield self.frame()
             def frame(self):
                 im = np.zeros((800, 848), np.uint8)
                 return type("F", (), {"left": im, "right": im})()
@@ -346,7 +358,7 @@ class ReplayMatrixTests(unittest.TestCase):
         result = type("R", (), {"detections": [], "detection_ran": False, "to_jsonable": lambda s: {"ok": 1}})()
         class Records:
             instance = None
-            def __init__(self): self.lines = []; self.closed = False; Records.instance = self
+            def __init__(self, *args, **kwargs): self.lines = []; self.closed = False; Records.instance = self
             def write(self, value): self.lines.append(value)
             def close(self): self.closed = True
         with tempfile.TemporaryDirectory() as td:
@@ -360,13 +372,21 @@ class ReplayMatrixTests(unittest.TestCase):
             import lib.tracker as tracker_package
             tracker_package.tracker = fake_tracker
             with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt, "lib.tracker.tracker": fake_tracker, "lib.models.model_loader": fake_loader, "lib.realtime.overlay": fake_overlay}), patch.object(replay, "StereoVideoCapture", Capture), patch.object(replay.cv2, "VideoWriter", Writer), \
-                 patch.object(replay, "process_frame", return_value=result), patch("pathlib.Path.open", return_value=Records()), patch("lib.realtime.calibration.load_stereo_calibration", return_value=type("C", (), {"camera_angles": [0., 0.]})()), \
+                 patch.object(replay, "process_frame", return_value=result), patch("pathlib.Path.open", side_effect=Records), patch("lib.realtime.calibration.load_stereo_calibration", return_value=type("C", (), {"camera_angles": [0., 0.]})()), \
                  patch.object(replay, "YoloObbDetector", return_value=object()), \
                  patch.object(replay, "YoloStereoBootstrap", return_value=object()), patch("lib.tracker.tracker.HandTracker"):
-                self.assertEqual(replay.main(["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(out), "--json-output", str(js)]), 0)
+                common = ["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(out), "--json-output", str(js)]
+                self.assertEqual(replay.main(common + ["--max-frames", "1"]), 0)
+                self.assertEqual(Writer.instances[-1].writes, 1)
+                self.assertEqual(len(Records.instance.lines), 1)
+                self.assertEqual(Capture.instances[-1].reads, 1)
+                self.assertTrue(Writer.instances[-1].released)
+                self.assertTrue(Capture.instances[-1].closed); self.assertTrue(Records.instance.closed)
+                self.assertEqual(replay.main(common + ["--max-frames", "5"]), 0)
             self.assertEqual(Writer.instances[-1].writes, 2); self.assertTrue(Writer.instances[-1].released)
             self.assertTrue(Capture.instances[-1].closed); self.assertTrue(Records.instance.closed)
             self.assertEqual(len(Records.instance.lines), 2)
+            self.assertEqual(Capture.instances[-1].reads, 2)
 
     def test_main_releases_resources_when_frame_processing_raises(self):
         import run_yolo_obb_umetrack_replay as replay

@@ -156,6 +156,10 @@ conda run -n umetrack python run_yolo_obb_umetrack_replay.py \
   --json-output /absolute/path/replay.jsonl
 ```
 
+For a bounded smoke test, add `--max-frames N` (for example,
+`--max-frames 30`) to stop after N successfully read stereo frames. Without
+this option replay processes the complete synchronized input stream.
+
 The replay output is an annotated side-by-side video plus per-frame JSONL
 diagnostics. The calibration exporter does not capture or save image frames.
 
