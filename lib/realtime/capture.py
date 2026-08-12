@@ -1,6 +1,7 @@
 """OpenCV/RealSense sources and low-latency latest-frame capture."""
 
 from dataclasses import dataclass
+import math
 import os
 from queue import Empty, Full, Queue
 import sys
@@ -124,7 +125,9 @@ class StereoVideoCapture:
         left_fps = self._left.get(cv2.CAP_PROP_FPS)
         right_fps = self._right.get(cv2.CAP_PROP_FPS)
         if (
-            left_fps <= 0
+            not math.isfinite(left_fps)
+            or not math.isfinite(right_fps)
+            or left_fps <= 0
             or right_fps <= 0
             or abs(left_fps - right_fps) > 1e-3
         ):
@@ -143,6 +146,7 @@ class StereoVideoCapture:
                 "Stereo video frame counts must match: "
                 f"left={left_count}, right={right_count}"
             )
+        self._expected_frame_count = left_count if strict_frame_count else None
 
     def close(self) -> None:
         self._left.release()
@@ -154,11 +158,20 @@ class StereoVideoCapture:
             left_ok, left_image = self._left.read()
             right_ok, right_image = self._right.read()
             if not left_ok and not right_ok:
+                if (
+                    self._expected_frame_count is not None
+                    and frame_index < self._expected_frame_count
+                ):
+                    raise RuntimeError(
+                        "both streams failed early at frame "
+                        f"{frame_index}; expected {self._expected_frame_count} frames"
+                    )
                 return
             if left_ok != right_ok:
+                failed_side = "left" if not left_ok else "right"
                 raise RuntimeError(
-                    "Synchronized stereo videos ended at different times "
-                    f"at frame {frame_index}"
+                    f"Synchronized stereo videos ended early on the {failed_side} "
+                    f"side at frame {frame_index}"
                 )
             timestamp = frame_index / self._fps
             yield StereoFrame(

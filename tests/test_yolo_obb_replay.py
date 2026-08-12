@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +51,47 @@ class FakeVideoCapture:
 
 
 class StereoVideoCaptureTests(unittest.TestCase):
+    def write_mjpg_video(self, path, intensities, fps):
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, (848, 800)
+        )
+        if not writer.isOpened():
+            self.fail(f"Could not open MJPG AVI writer for {path}")
+        try:
+            for intensity in intensities:
+                image = np.full((800, 848, 3), intensity, dtype=np.uint8)
+                writer.write(image)
+        finally:
+            writer.release()
+
+    def test_replays_real_mjpg_videos_in_order_with_file_timestamps(self):
+        fps = 10.0
+        left_intensities = [20, 100, 220]
+        right_intensities = [40, 140, 240]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            left_path = Path(temp_dir) / "left.avi"
+            right_path = Path(temp_dir) / "right.avi"
+            self.write_mjpg_video(left_path, left_intensities, fps)
+            self.write_mjpg_video(right_path, right_intensities, fps)
+
+            capture = StereoVideoCapture(left_path, right_path)
+            try:
+                frames = list(capture.frames())
+            finally:
+                capture.close()
+
+        self.assertEqual(len(frames), 3)
+        self.assertEqual([frame.left.shape for frame in frames], [(800, 848)] * 3)
+        self.assertEqual([frame.right.shape for frame in frames], [(800, 848)] * 3)
+        self.assertEqual(
+            [int(frame.left.mean()) for frame in frames], left_intensities
+        )
+        self.assertEqual(
+            [int(frame.right.mean()) for frame in frames], right_intensities
+        )
+        self.assertEqual([frame.left_time for frame in frames], [0.0, 0.1, 0.2])
+        self.assertEqual([frame.right_time for frame in frames], [0.0, 0.1, 0.2])
+
     def test_emits_native_synchronized_grayscale_pairs_with_equal_timestamps(self):
         left = FakeVideoCapture([np.full((800, 848, 3), 10, dtype=np.uint8)])
         right = FakeVideoCapture([np.full((800, 848, 3), 20, dtype=np.uint8)])
@@ -77,7 +120,7 @@ class StereoVideoCaptureTests(unittest.TestCase):
         self.assertTrue(left.released)
         self.assertTrue(right.released)
 
-    def test_reports_exact_frame_when_one_side_ends_early(self):
+    def test_reports_exact_frame_when_right_side_ends_early(self):
         image = np.zeros((800, 848), dtype=np.uint8)
         left = FakeVideoCapture([image, image])
         right = FakeVideoCapture([image])
@@ -86,7 +129,19 @@ class StereoVideoCaptureTests(unittest.TestCase):
             capture = StereoVideoCapture("left.mp4", "right.mp4", strict_frame_count=False)
             frames = capture.frames()
             next(frames)
-            with self.assertRaisesRegex(RuntimeError, r"frame 1"):
+            with self.assertRaisesRegex(RuntimeError, r"right.*frame 1"):
+                next(frames)
+
+    def test_reports_exact_frame_when_left_side_ends_early(self):
+        image = np.zeros((800, 848), dtype=np.uint8)
+        left = FakeVideoCapture([image])
+        right = FakeVideoCapture([image, image])
+
+        with patch("lib.realtime.capture.cv2.VideoCapture", side_effect=[left, right]):
+            capture = StereoVideoCapture("left.mp4", "right.mp4", strict_frame_count=False)
+            frames = capture.frames()
+            next(frames)
+            with self.assertRaisesRegex(RuntimeError, r"left.*frame 1"):
                 next(frames)
 
     def test_normal_simultaneous_eof_does_not_error(self):
@@ -97,6 +152,15 @@ class StereoVideoCaptureTests(unittest.TestCase):
         with patch("lib.realtime.capture.cv2.VideoCapture", side_effect=[left, right]):
             capture = StereoVideoCapture("left.mp4", "right.mp4")
             self.assertEqual(len(list(capture.frames())), 1)
+
+    def test_strict_mode_rejects_both_streams_ending_before_reported_count(self):
+        left = FakeVideoCapture([], frame_count=3)
+        right = FakeVideoCapture([], frame_count=3)
+
+        with patch("lib.realtime.capture.cv2.VideoCapture", side_effect=[left, right]):
+            capture = StereoVideoCapture("left.mp4", "right.mp4")
+            with self.assertRaisesRegex(RuntimeError, r"both streams failed early.*frame 0"):
+                next(capture.frames())
 
     def test_rejects_size_mismatch(self):
         left = FakeVideoCapture([], width=848, height=800)
@@ -116,6 +180,18 @@ class StereoVideoCaptureTests(unittest.TestCase):
         with patch("lib.realtime.capture.cv2.VideoCapture", side_effect=[left, right]):
             with self.assertRaisesRegex(ValueError, r"30.0.*29.0"):
                 StereoVideoCapture("left.mp4", "right.mp4")
+
+    def test_rejects_nonfinite_fps(self):
+        for fps in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(fps=fps):
+                left = FakeVideoCapture([], fps=fps)
+                right = FakeVideoCapture([], fps=fps)
+
+                with patch(
+                    "lib.realtime.capture.cv2.VideoCapture", side_effect=[left, right]
+                ):
+                    with self.assertRaisesRegex(ValueError, "FPS"):
+                        StereoVideoCapture("left.mp4", "right.mp4")
 
     def test_rejects_reported_frame_count_mismatch_when_strict(self):
         left = FakeVideoCapture([], frame_count=12)
