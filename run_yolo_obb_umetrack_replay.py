@@ -38,6 +38,8 @@ class FrameResult:
                 "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
                 "error": self.error}
 
+FrameDiagnostics = FrameResult
+
 
 @dataclass
 class ReplayRuntime:
@@ -100,7 +102,6 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     """Process exactly one frame, with one optional YOLO and one track call."""
     if frame_index < 0:
         raise ValueError("frame_index must be nonnegative")
-    input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
     cameras = getattr(runtime.calibration, "cameras", None)
     if cameras is not None:
         if len(cameras) != 2:
@@ -110,18 +111,18 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 expected = getattr(view, attr, actual)
                 if int(expected) != int(actual):
                     raise ValueError(f"calibration {attr} {expected} does not match frame {actual}")
+    input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
     previous = dict(runtime.previous_poses)
     tracked_ids = sorted(previous)
     run_yolo = bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
     detections = []
     seeds: dict[int, Any] = {}
     if run_yolo:
-        try:
-            detections = runtime.detector.detect(input_frame)
-        except (TypeError, AttributeError):
-            detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
+        detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
         raw_seeds = runtime.bootstrap.seed(input_frame, detections, previous)
-        allowed = set(runtime.coordinator.seedable_hands())
+        allowed = {h for h in runtime.coordinator.seedable_hands()
+                   if str(getattr(runtime.coordinator, "get_state", lambda x: "absent")(h)).lower()
+                   in ("absent", "recovering", "handlifecycle.absent", "handlifecycle.recovering")}
         seeds = {}
         for key, value in raw_seeds.items():
             hand = int(key)
@@ -181,6 +182,15 @@ def main(argv: list[str] | None = None) -> int:
                         (args.calibration, "calibration"), (args.model, "model")):
         if not Path(path).is_file():
             raise FileNotFoundError(f"{label} does not exist: {path}")
+    inputs = {Path(args.left_video).resolve(), Path(args.right_video).resolve(), Path(args.calibration).resolve(), Path(args.model).resolve()}
+    outputs = [Path(args.output).resolve(), Path(args.json_output).resolve()]
+    if len(set(outputs)) != 2 or any(p in inputs for p in outputs):
+        raise ValueError("output paths must be distinct from each other and all inputs")
+    for destination in outputs:
+        if not destination.parent.exists():
+            raise FileNotFoundError(f"output directory does not exist: {destination.parent}")
+        if destination.exists() and not destination.is_file():
+            raise ValueError(f"output path is not a regular file: {destination}")
     if args.min_num_crops <= 0:
         raise ValueError("--min-num-crops must be positive")
     from lib.realtime.calibration import load_stereo_calibration
