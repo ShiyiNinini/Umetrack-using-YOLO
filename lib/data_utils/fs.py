@@ -72,6 +72,10 @@ def read_bytes(
     """
     Read contents of a file (or part of them) as a byte string.
     """
+    if start is not None:
+        start = int(start)
+    if stop is not None:
+        stop = int(stop)
     with open(path, "rb") as f:
         if start:
             f.seek(start)

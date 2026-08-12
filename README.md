@@ -138,14 +138,22 @@ extrinsics directly from the active fisheye stream profiles. The T265
 `KANNALA_BRANDT4` projection is preserved rather than treating its four
 coefficients as UmeTrack `FishEye62` coefficients.
 
-Install MediaPipe in the same Python 3.9 environment used by UmeTrack:
+The production bootstrap uses only MediaPipe's standalone palm detector. On
+the verified macOS arm64/Python 3.9 setup, install LiteRT 1.3.0:
 
 ```bash
-conda run -n umetrack pip install "mediapipe>=0.10.14"
+conda run -n umetrack python -m pip install "ai-edge-litert==1.3.0"
 conda run -n umetrack python ../mediapipe_hand_landmarker/download_model.py
+conda run -n umetrack python tools/extract_palm_detector.py \
+  ../mediapipe_hand_landmarker/models/hand_landmarker.task
 ```
 
-Run automatic single-hand initialization and realtime UmeTrack inference:
+LiteRT 1.4.0 is intentionally not used on this setup: its macOS arm64 wheel
+links `libpywrap_litert_common.dylib` but does not contain that library. The
+1.3.0 interpreter is statically linked and has been verified with the extracted
+model. No model is downloaded or extracted implicitly at runtime.
+
+Run automatic one- or two-hand initialization and realtime UmeTrack inference:
 
 ```bash
 MPLCONFIGDIR=/tmp/umetrack-mpl \
@@ -153,21 +161,36 @@ XDG_CACHE_HOME=/tmp/umetrack-cache \
 conda run -n umetrack python run_realtime_stereo.py \
   --source realsense \
   --realsense-stream infrared \
-  --bootstrap mediapipe \
-  --mediapipe-model ../mediapipe_hand_landmarker/models/hand_landmarker.task \
+  --bootstrap palm \
+  --palm-model ../mediapipe_hand_landmarker/models/hand_detector.tflite \
   --hand auto \
   --preview
 ```
 
 Add `--json-output` to write one JSON record per processed frame. Each tracked
 hand contains UmeTrack joint angles, wrist transform, view count, and 21 3D
-landmarks in millimetres. MediaPipe is used only to find/relocalize the hand;
-the displayed and exported pose comes from UmeTrack.
+landmarks in millimetres. The palm detector is used only to create/verify the
+ROI; the displayed and exported landmarks come from UmeTrack. Per-hand JSON
+also reports `tracking_state`, `roi_source`, `palm_score`, `matched_views`,
+`palm_reprojection_error_px`, and `single_view_age`.
 
-The first version tracks one hand. Both fisheye cameras must see the hand for
-the stereo bootstrap. Keep cables and mounts out of both circular images and
-place the hand roughly 100–1000 mm from the camera. The overlay reports
-`DETECTING` until stereo initialization succeeds, then switches to `TRACKING`.
+With `--hand auto`, the adapter can initialize and track both hands. The
+preview renders hand index 0 as a green `L/0` skeleton and hand index 1 as a
+magenta `R/1` skeleton. A `hands=2` counter alone is not proof of successful
+dual-hand tracking: both differently coloured skeletons must be visibly
+attached to two physical hands. The status line reports raw left/right
+detection counts as `det=L/R`, two-track wrist separation as `sep=...mm`, and
+the most recent accepted bootstrap reprojection error as `err=...`.
+
+Both fisheye cameras must see each hand for stereo bootstrap. Keep cables and
+mounts out of both circular images and place the hands roughly 100–1000 mm from
+the camera. The overlay reports `DETECTING` until stereo initialization
+succeeds, then switches to `TRACKING`.
+
+`--bootstrap mediapipe --mediapipe-model ...` and `--bootstrap manual` remain
+available as comparison and smoke-test paths. Palm is the default. In
+`--hand auto` mode initial acquisition requires two stereo palm pairs; use
+`--hand left` or `--hand right` for an intentional single-hand startup.
 
 On macOS, camera and MediaPipe Metal access may be unavailable from sandboxed
 shells even when USB enumeration works. Run the command from Terminal if a

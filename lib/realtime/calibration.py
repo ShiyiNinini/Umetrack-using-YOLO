@@ -1,11 +1,17 @@
 """RealSense fisheye projection and factory-calibration conversion."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+import json
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from lib.common.camera import CameraModel, NoDistortion
+from lib.common.camera import (
+    CameraModel,
+    Fisheye62CameraModel,
+    NoDistortion,
+    PinholePlaneCameraModel,
+)
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,102 @@ class KannalaBrandt4CameraModel(CameraModel):
         )
         xy = points * radial_scale[..., None]
         return np.concatenate((xy, np.cos(theta)[..., None]), axis=-1)
+
+
+def _as_xf(matrix: Sequence[Sequence[float]]) -> np.ndarray:
+    xf = np.asarray(matrix, dtype=np.float32)
+    if xf.shape == (3, 4):
+        xf4 = np.eye(4, dtype=np.float32)
+        xf4[:3, :] = xf
+        return xf4
+    if xf.shape == (4, 4):
+        return xf
+    raise ValueError("camera_to_world_xf must be a 3x4 or 4x4 matrix")
+
+
+def _camera_from_config(config: Dict) -> CameraModel:
+    model = config.get("model", "pinhole").lower()
+    width = int(config["width"])
+    height = int(config["height"])
+    f = (float(config["fx"]), float(config["fy"]))
+    c = (float(config["cx"]), float(config["cy"]))
+    camera_to_world_xf = _as_xf(config.get("camera_to_world_xf", np.eye(4)))
+    if model in {"pinhole", "pinholeplane"}:
+        return PinholePlaneCameraModel(
+            width, height, f, c, [], camera_to_world_xf=camera_to_world_xf
+        )
+    if model in {"fisheye62", "fisheye"}:
+        coeffs = config.get("distortion", [0.0] * 8)
+        if len(coeffs) != 8:
+            raise ValueError("fisheye62 cameras require 8 distortion values")
+        return Fisheye62CameraModel(
+            width, height, f, c, coeffs, camera_to_world_xf=camera_to_world_xf
+        )
+    if model in {"kannala_brandt4", "kb4"}:
+        return KannalaBrandt4CameraModel(
+            width,
+            height,
+            f,
+            c,
+            config.get("distortion", [0.0] * 4),
+            camera_to_world_xf=camera_to_world_xf,
+        )
+    raise ValueError(f"Unsupported camera model: {config['model']}")
+
+
+def calibration_to_jsonable(calibration: RealSenseStereoCalibration) -> Dict:
+    cameras = []
+    for camera in calibration.cameras:
+        model = (
+            "kannala_brandt4"
+            if isinstance(camera, KannalaBrandt4CameraModel)
+            else "pinhole"
+        )
+        cameras.append(
+            {
+                "model": model,
+                "width": camera.width,
+                "height": camera.height,
+                "fx": float(camera.f[0]),
+                "fy": float(camera.f[1]),
+                "cx": float(camera.c[0]),
+                "cy": float(camera.c[1]),
+                "distortion": [
+                    float(value) for value in getattr(camera, "coeffs", [])
+                ],
+                "camera_to_world_xf": np.asarray(
+                    camera.camera_to_world_xf, dtype=np.float64
+                ).tolist(),
+            }
+        )
+    return {"camera_angles": list(calibration.camera_angles), "cameras": cameras}
+
+
+def calibration_from_config(config: Dict) -> RealSenseStereoCalibration:
+    """Build a stereo calibration from an already-loaded JSON object."""
+    camera_configs = config.get("cameras")
+    if not isinstance(camera_configs, list) or len(camera_configs) != 2:
+        raise ValueError("Calibration JSON must contain exactly two cameras")
+    cameras = [_camera_from_config(item) for item in camera_configs]
+    camera_angles = config.get("camera_angles", [0.0, 0.0])
+    if len(camera_angles) != 2:
+        raise ValueError("camera_angles must contain exactly two values")
+    baseline_mm = float(
+        np.linalg.norm(
+            cameras[1].camera_to_world_xf[:3, 3]
+            - cameras[0].camera_to_world_xf[:3, 3]
+        )
+    )
+    return RealSenseStereoCalibration(
+        cameras=cameras,
+        camera_angles=[float(angle) for angle in camera_angles],
+        baseline_mm=baseline_mm,
+    )
+
+
+def load_stereo_calibration(path: str) -> RealSenseStereoCalibration:
+    with open(path, "r", encoding="utf-8") as fp:
+        return calibration_from_config(json.load(fp))
 
 
 def format_calibration_summary(calibration: RealSenseStereoCalibration) -> str:

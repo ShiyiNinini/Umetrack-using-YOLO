@@ -95,8 +95,12 @@ class HandTracker:
         self._min_required_vis_landmarks: int = opts.min_required_vis_landmarks
         self._valid_tracking_history = np.zeros(2, dtype=bool)
 
-    def reset_history(self) -> None:
-        self._valid_tracking_history[:] = False
+    def reset_history(self, hand_indices: Optional[List[int]] = None) -> None:
+        """Reset temporal memory for every hand or only selected hand indices."""
+        if hand_indices is None:
+            self._valid_tracking_history[:] = False
+            return
+        self._valid_tracking_history[np.asarray(hand_indices, dtype=int)] = False
 
     def gen_crop_cameras(
         self,

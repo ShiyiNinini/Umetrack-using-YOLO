@@ -21,31 +21,50 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-import torch
 
-from lib.common.camera import (
-    CameraModel,
-    Fisheye62CameraModel,
-    PinholePlaneCameraModel,
-)
+from lib.common.camera import PinholePlaneCameraModel
+from lib.common.hand import scaled_hand_model
 from lib.models.model_loader import load_pretrained_model
 from lib.realtime.bootstrap import (
     MediaPipeStereoBootstrapDetector,
     MediaPipeTasksDetector,
+    confirmed_hand_indices,
+    confirmed_hand_view_counts,
 )
 from lib.realtime.calibration import (
     RealSenseStereoCalibration,
-    calibration_from_realsense_profiles,
-    format_calibration_summary,
+    calibration_from_config,
+    calibration_to_jsonable,
+    load_stereo_calibration,
 )
-from lib.realtime.capture import LatestFrameCapture
-from lib.realtime.overlay import draw_landmarks, project_landmarks
-from lib.realtime.state import TrackingMode, TrackingStateMachine
+from lib.realtime.capture import (
+    LatestFrameCapture,
+    OpenCVSingleCapture,
+    OpenCVStereoCapture,
+    RealSenseStereoCapture,
+    StereoFrame,
+    make_stereo_capture,
+    split_side_by_side_frame,
+)
+from lib.realtime.palm import LiteRTPalmDetector
+from lib.realtime.palm_crop import PalmStereoBootstrapDetector
+from lib.realtime.palm_pipeline import (
+    PalmRuntimeCoordinator,
+    track_frame_with_palm_crops,
+)
+from lib.realtime.rectify import FisheyeDetectionRectifier
+from lib.realtime.overlay import (
+    diagnostics_to_jsonable,
+    format_hand_labels,
+    format_tracking_diagnostics,
+    make_preview_image,
+    wrist_separation_mm,
+)
+from lib.realtime.state import MultiHandTrackingCoordinator
 from lib.tracker.perspective_crop import landmarks_from_hand_pose
 from lib.tracker.tracker import HandTracker, HandTrackerOpts, InputFrame, ViewData
 from lib.tracker.tracking_result import SingleHandPose, TrackingResult
@@ -56,18 +75,6 @@ LEFT_HAND = 0
 RIGHT_HAND = 1
 
 
-@dataclass(frozen=True)
-class StereoFrame:
-    left: np.ndarray
-    right: np.ndarray
-    left_time: float
-    right_time: float
-
-    @property
-    def timestamp_delta_ms(self) -> float:
-        return abs(self.left_time - self.right_time) * 1000.0
-
-
 class BootstrapDetector:
     """Detector contract for UmeTrack crop initialization.
 
@@ -76,7 +83,12 @@ class BootstrapDetector:
     memory can continue from the previous UmeTrack output.
     """
 
-    def detect(self, input_frame: InputFrame) -> Dict[int, SingleHandPose]:
+    def detect(
+        self,
+        input_frame: InputFrame,
+        frame_index: Optional[int] = None,
+        known_hand_landmarks: Optional[Dict[int, np.ndarray]] = None,
+    ) -> Dict[int, SingleHandPose]:
         raise NotImplementedError
 
 
@@ -96,7 +108,12 @@ class ManualBootstrapDetector(BootstrapDetector):
         self._hand_idx = LEFT_HAND if hand == "left" else RIGHT_HAND
         self._z_mm = float(z_mm)
 
-    def detect(self, input_frame: InputFrame) -> Dict[int, SingleHandPose]:
+    def detect(
+        self,
+        input_frame: InputFrame,
+        frame_index: Optional[int] = None,
+        known_hand_landmarks: Optional[Dict[int, np.ndarray]] = None,
+    ) -> Dict[int, SingleHandPose]:
         wrist_xform = np.eye(4, dtype=np.float32)
         wrist_xform[:3, 3] = np.array([0.0, 0.0, self._z_mm], dtype=np.float32)
         return {
@@ -106,269 +123,6 @@ class ManualBootstrapDetector(BootstrapDetector):
                 hand_confidence=1.0,
             )
         }
-
-
-class OpenCVStereoCapture:
-    def __init__(
-        self,
-        left_camera: int,
-        right_camera: int,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-    ) -> None:
-        self._left = cv2.VideoCapture(left_camera)
-        self._right = cv2.VideoCapture(right_camera)
-        if not self._left.isOpened():
-            raise RuntimeError(f"Could not open left camera index {left_camera}")
-        if not self._right.isOpened():
-            raise RuntimeError(f"Could not open right camera index {right_camera}")
-
-        for capture in (self._left, self._right):
-            if width is not None:
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            if height is not None:
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-
-    def close(self) -> None:
-        self._left.release()
-        self._right.release()
-
-    def frames(self) -> Iterator[StereoFrame]:
-        while True:
-            left_ok, left_bgr = self._left.read()
-            left_time = time.perf_counter()
-            right_ok, right_bgr = self._right.read()
-            right_time = time.perf_counter()
-            if not left_ok or not right_ok:
-                raise RuntimeError("Failed to read synchronized stereo frames")
-            yield StereoFrame(
-                left=_to_gray(left_bgr),
-                right=_to_gray(right_bgr),
-                left_time=left_time,
-                right_time=right_time,
-            )
-
-
-class OpenCVSingleCapture:
-    def __init__(
-        self,
-        camera: int,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-    ) -> None:
-        self._camera = camera
-        self._capture = cv2.VideoCapture(camera)
-        if not self._capture.isOpened():
-            raise RuntimeError(
-                f"Could not open camera index {camera}. On macOS, check "
-                "System Settings > Privacy & Security > Camera and allow "
-                "Terminal/iTerm or the app running this command."
-            )
-
-        if width is not None:
-            self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        if height is not None:
-            self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-
-    def close(self) -> None:
-        self._capture.release()
-
-    def frames(self) -> Iterator[Tuple[np.ndarray, float]]:
-        while True:
-            ok, image = self._capture.read()
-            timestamp = time.perf_counter()
-            if not ok:
-                raise RuntimeError(f"Failed to read frame from camera {self._camera}")
-            yield image, timestamp
-
-
-def configure_realsense_python_path() -> Optional[str]:
-    """Add a locally built librealsense Python binding path when available."""
-    candidates = [
-        os.environ.get("REALSENSE_PYTHON_PATH"),
-        os.path.expanduser("~/librealsense/build-py39/wrappers/python"),
-        os.path.expanduser("~/librealsense/build/wrappers/python"),
-    ]
-    for path in candidates:
-        if not path or not os.path.isdir(path):
-            continue
-        if path not in sys.path:
-            sys.path.insert(0, path)
-        return path
-    return None
-
-
-class RealSenseStereoCapture:
-    def __init__(
-        self,
-        stream: str = "infrared",
-        width: int = 848,
-        height: int = 800,
-        fps: int = 30,
-    ) -> None:
-        configure_realsense_python_path()
-        import pyrealsense2 as rs
-
-        # initialization
-        self._rs = rs
-        self._pipeline = rs.pipeline()
-        self._config = rs.config()
-        self._stream = stream
-
-        if stream == "infrared":
-            # T265 exposes its stereo pair as fisheye streams. D4xx cameras use
-            # infrared streams instead, but this adapter targets the connected
-            # T265 under ~/librealsense.
-            self._config.enable_stream(rs.stream.fisheye, 1, width, height, rs.format.y8, fps)
-            self._config.enable_stream(rs.stream.fisheye, 2, width, height, rs.format.y8, fps)
-        elif stream == "color_depth":
-            self._config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-            self._config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
-        else:
-            raise ValueError("--realsense-stream must be infrared or color_depth")
-
-        active_profile = self._pipeline.start(self._config)
-        self.calibration = None
-        if stream == "infrared":
-            left_profile = active_profile.get_stream(rs.stream.fisheye, 1)
-            right_profile = active_profile.get_stream(rs.stream.fisheye, 2)
-            device = active_profile.get_device()
-            device_name = device.get_info(rs.camera_info.name)
-            serial = device.get_info(rs.camera_info.serial_number)
-            self.calibration = calibration_from_realsense_profiles(
-                left_profile,
-                right_profile,
-                device_name=device_name,
-                serial=serial,
-            )
-            print(format_calibration_summary(self.calibration), file=sys.stderr)
-
-    def close(self) -> None:
-        self._pipeline.stop()
-
-    def frames(self) -> Iterator[StereoFrame]:
-        while True:
-            frames = self._pipeline.wait_for_frames()
-            timestamp = time.perf_counter()
-            # Convert to numpy
-            if self._stream == "infrared":
-                left_frame = frames.get_fisheye_frame(1)
-                right_frame = frames.get_fisheye_frame(2)
-                if not left_frame or not right_frame:
-                    raise RuntimeError("Failed to read both RealSense fisheye streams")
-                left = np.asanyarray(left_frame.get_data())
-                right = np.asanyarray(right_frame.get_data())
-            else:
-                color_frame = frames.get_color_frame()
-                depth_frame = frames.get_depth_frame()
-                if not color_frame or not depth_frame:
-                    raise RuntimeError("Failed to read RealSense color/depth streams")
-                left = _to_gray(np.asanyarray(color_frame.get_data()))
-                depth = np.asanyarray(depth_frame.get_data())
-                right = cv2.convertScaleAbs(depth, alpha=0.03)
-
-            yield StereoFrame(
-                left=left,
-                right=right,
-                left_time=timestamp,
-                right_time=timestamp,
-            )
-
-
-def _to_gray(image: np.ndarray) -> np.ndarray:
-    if image.ndim == 2:
-        return image
-    if image.ndim == 3:
-        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    raise ValueError(f"Unsupported image shape: {image.shape}")
-
-
-def split_side_by_side_frame(image: np.ndarray, timestamp: float) -> StereoFrame:
-    gray = _to_gray(image)
-    if gray.shape[1] < 2 or gray.shape[1] % 2 != 0:
-        raise ValueError(
-            f"Expected an even-width side-by-side stereo image, got {gray.shape}"
-        )
-    mid_x = gray.shape[1] // 2
-    return StereoFrame(
-        left=gray[:, :mid_x].copy(),
-        right=gray[:, mid_x:].copy(),
-        left_time=timestamp,
-        right_time=timestamp,
-    )
-
-
-def _as_xf(matrix: Sequence[Sequence[float]]) -> np.ndarray:
-    xf = np.asarray(matrix, dtype=np.float32)
-    if xf.shape == (3, 4):
-        xf4 = np.eye(4, dtype=np.float32)
-        xf4[:3, :] = xf
-        return xf4
-    if xf.shape == (4, 4):
-        return xf
-    raise ValueError("camera_to_world_xf must be a 3x4 or 4x4 matrix")
-
-
-def _camera_from_config(config: Dict) -> CameraModel:
-    model = config.get("model", "pinhole").lower()
-    width = int(config["width"])
-    height = int(config["height"])
-    fx = float(config["fx"])
-    fy = float(config["fy"])
-    cx = float(config["cx"])
-    cy = float(config["cy"])
-    camera_to_world_xf = _as_xf(config.get("camera_to_world_xf", np.eye(4)))
-
-    if model in {"pinhole", "pinholeplane"}:
-        return PinholePlaneCameraModel(
-            width,
-            height,
-            (fx, fy),
-            (cx, cy),
-            [],
-            camera_to_world_xf=camera_to_world_xf,
-        )
-
-    if model in {"fisheye62", "fisheye"}:
-        coeffs = config.get("distortion", [0.0] * 8)
-        if len(coeffs) != 8:
-            raise ValueError("fisheye62 cameras require 8 distortion values")
-        return Fisheye62CameraModel(
-            width,
-            height,
-            (fx, fy),
-            (cx, cy),
-            coeffs,
-            camera_to_world_xf=camera_to_world_xf,
-        )
-
-    raise ValueError(f"Unsupported camera model: {config['model']}")
-
-
-def load_stereo_calibration(path: str) -> RealSenseStereoCalibration:
-    with open(path, "r", encoding="utf-8") as fp:
-        config = json.load(fp)
-
-    camera_configs = config.get("cameras")
-    if not isinstance(camera_configs, list) or len(camera_configs) != 2:
-        raise ValueError("Calibration JSON must contain exactly two cameras")
-
-    cameras = [_camera_from_config(camera_config) for camera_config in camera_configs]
-    camera_angles = config.get("camera_angles", [0.0, 0.0])
-    if len(camera_angles) != 2:
-        raise ValueError("camera_angles must contain exactly two values")
-
-    baseline_mm = float(
-        np.linalg.norm(
-            cameras[1].camera_to_world_xf[:3, 3]
-            - cameras[0].camera_to_world_xf[:3, 3]
-        )
-    )
-    return RealSenseStereoCalibration(
-        cameras=cameras,
-        camera_angles=[float(angle) for angle in camera_angles],
-        baseline_mm=baseline_mm,
-    )
 
 
 def input_frame_from_stereo(
@@ -391,88 +145,33 @@ def input_frame_from_stereo(
     )
 
 
-def make_preview_image(
-    frame: StereoFrame,
-    input_frame: InputFrame,
-    hand_counts: Dict[int, int],
-    landmark_sets: Optional[Dict[int, np.ndarray]] = None,
-    tracking_mode: str = "",
-    fps: float = 0.0,
-    inference_ms: float = 0.0,
-) -> np.ndarray:
-    left = cv2.cvtColor(frame.left, cv2.COLOR_GRAY2BGR)
-    right = cv2.cvtColor(frame.right, cv2.COLOR_GRAY2BGR)
-    for landmarks in (landmark_sets or {}).values():
-        left_pixels, left_visible = project_landmarks(
-            input_frame.views[0].camera, landmarks
-        )
-        right_pixels, right_visible = project_landmarks(
-            input_frame.views[1].camera, landmarks
-        )
-        left = draw_landmarks(left, left_pixels, left_visible)
-        right = draw_landmarks(right, right_pixels, right_visible)
-    if left.shape[0] != right.shape[0]:
-        right = cv2.resize(right, (right.shape[1], left.shape[0]))
-    preview = np.hstack([left, right])
-
-    split_x = left.shape[1]
-    cv2.line(preview, (split_x, 0), (split_x, preview.shape[0] - 1), (0, 255, 255), 1)
-    cv2.putText(
-        preview,
-        "left",
-        (12, 26),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 255, 0),
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        preview,
-        "right",
-        (split_x + 12, 26),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 255, 0),
-        2,
-        cv2.LINE_AA,
-    )
-    status = (
-        f"views={len(input_frame.views)} "
-        f"hands={len(hand_counts)} hand={format_hand_labels(hand_counts)} "
-        f"dt={frame.timestamp_delta_ms:.1f}ms "
-        f"{tracking_mode} fps={fps:.1f} infer={inference_ms:.1f}ms"
-    )
-    cv2.putText(
-        preview,
-        status,
-        (12, preview.shape[0] - 16),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (255, 255, 255),
-        1,
-        cv2.LINE_AA,
-    )
-    return preview
-
-
-def format_hand_labels(hand_counts: Dict[int, int]) -> str:
-    labels = {LEFT_HAND: "left", RIGHT_HAND: "right"}
-    return ",".join(labels.get(index, str(index)) for index in sorted(hand_counts)) or "none"
-
-
 def load_generic_hand_model(root: str):
     hand_model_path = os.path.join(root, "dataset", "generic_hand_model.json")
     return load_hand_model_from_dict(_load_json(hand_model_path))
 
 
-def choose_bootstrap_detector(args: argparse.Namespace) -> BootstrapDetector:
+def choose_bootstrap_detector(
+    args: argparse.Namespace,
+    calibration: Optional[RealSenseStereoCalibration] = None,
+    crop_image_size: Tuple[int, int] = (96, 96),
+) -> BootstrapDetector:
     if args.bootstrap == "manual":
         return ManualBootstrapDetector(args.bootstrap_hand, args.bootstrap_z_mm)
     if args.bootstrap == "mediapipe":
         if not args.mediapipe_model:
             raise ValueError("--mediapipe-model is required with --bootstrap mediapipe")
-        detector = MediaPipeTasksDetector(args.mediapipe_model)
+        detector = MediaPipeTasksDetector(
+            args.mediapipe_model,
+            num_hands=2 if args.hand == "auto" else 1,
+            min_detection_confidence=args.detection_confidence,
+            min_presence_confidence=args.detection_confidence,
+        )
+        rectifiers = None
+        if calibration is not None and args.detect_fov_deg > 0:
+            rectifiers = [
+                FisheyeDetectionRectifier(camera, fov_deg=args.detect_fov_deg)
+                for camera in calibration.cameras
+            ]
         return MediaPipeStereoBootstrapDetector(
             detector=detector,
             hand=args.hand,
@@ -480,6 +179,28 @@ def choose_bootstrap_detector(args: argparse.Namespace) -> BootstrapDetector:
             min_depth_mm=100.0,
             max_depth_mm=1000.0,
             max_reprojection_error_px=args.max_reprojection_error,
+            rectifiers=rectifiers,
+            stale_view_max_age=args.stale_view_age,
+        )
+    if args.bootstrap == "palm":
+        detector = LiteRTPalmDetector(
+            args.palm_model,
+            score_threshold=args.detection_confidence,
+            nms_iou=args.palm_nms_iou,
+        )
+        rectifiers = None
+        if calibration is not None and args.detect_fov_deg > 0:
+            rectifiers = [
+                FisheyeDetectionRectifier(camera, fov_deg=args.detect_fov_deg)
+                for camera in calibration.cameras
+            ]
+        return PalmStereoBootstrapDetector(
+            detector=detector,
+            hand=args.hand,
+            rectifiers=rectifiers,
+            roi_scale=args.palm_roi_scale,
+            max_reprojection_error_px=args.palm_max_reprojection_error,
+            crop_image_size=crop_image_size,
         )
     raise ValueError(f"Unsupported bootstrap detector: {args.bootstrap}")
 
@@ -499,27 +220,23 @@ def select_runtime_calibration(
     return load_stereo_calibration(args.calibration)
 
 
-def tracking_to_jsonable(tracking_result: TrackingResult, hand_model) -> Dict:
+def tracking_to_jsonable(
+    tracking_result: TrackingResult,
+    hand_model,
+    hand_metadata: Optional[Dict[int, Dict]] = None,
+) -> Dict:
     hands = {}
     for hand_idx, hand_pose in tracking_result.hand_poses.items():
         landmarks = landmarks_from_hand_pose(hand_model, hand_pose, hand_idx)
-        hands[str(hand_idx)] = {
+        record = {
             "num_views": int(tracking_result.num_views.get(hand_idx, 0)),
             "joint_angles": hand_pose.joint_angles.tolist(),
             "wrist_xform": hand_pose.wrist_xform.tolist(),
             "landmarks": landmarks.tolist(),
         }
+        record.update((hand_metadata or {}).get(hand_idx, {}))
+        hands[str(hand_idx)] = record
     return {"hands": hands}
-
-
-def accept_relocalization(
-    previous_tracking: Dict[int, SingleHandPose],
-    detected_tracking: Dict[int, SingleHandPose],
-) -> Dict[int, SingleHandPose]:
-    if previous_tracking and detected_tracking:
-        if set(previous_tracking) != set(detected_tracking):
-            return {}
-    return detected_tracking
 
 
 def track_frame_safely(
@@ -529,8 +246,23 @@ def track_frame_safely(
     bootstrap_tracking,
     camera_angles,
     min_num_crops: int,
+    calibrate_scale: bool = False,
+    palm_crop_cameras: Optional[Dict[int, Dict]] = None,
+    palm_seed_hands: Optional[set] = None,
 ) -> TrackingResult:
     try:
+        if palm_crop_cameras is not None:
+            return track_frame_with_palm_crops(
+                tracker,
+                input_frame,
+                hand_model,
+                bootstrap_tracking,
+                camera_angles,
+                min_num_crops,
+                palm_crop_cameras=palm_crop_cameras,
+                palm_seed_hands=palm_seed_hands,
+                calibrate_scale=calibrate_scale,
+            )
         crop_cameras = tracker.gen_crop_cameras(
             [view.camera for view in input_frame.views],
             camera_angles,
@@ -538,10 +270,42 @@ def track_frame_safely(
             bootstrap_tracking,
             min_num_crops=min_num_crops,
         )
+        if calibrate_scale:
+            return tracker.track_frame_and_calibrate_scale(input_frame, crop_cameras)
         return tracker.track_frame(input_frame, hand_model, crop_cameras)
     except (ValueError, np.linalg.LinAlgError) as error:
         print(f"Tracking crop rejected: {error}", file=sys.stderr)
         return TrackingResult()
+
+
+class OnlineScaleCalibrator:
+    """Live version of the official unknown-skeleton calibration flow.
+
+    While calibrating, the tracker runs in scale-prediction mode; once enough
+    per-frame skeleton scale samples are collected the generic hand model is
+    replaced with a user-scaled one and tracking continues with it.
+    """
+
+    def __init__(self, target_samples: int = 60) -> None:
+        self.target_samples = target_samples
+        self.samples: List[float] = []
+        self.scale: Optional[float] = None
+
+    @property
+    def calibrating(self) -> bool:
+        return self.target_samples > 0 and self.scale is None
+
+    def observe(self, tracking_result: TrackingResult, hand_model):
+        """Collect samples; returns the calibrated hand model once ready."""
+        if not self.calibrating:
+            return None
+        self.samples.extend(
+            float(value) for value in tracking_result.predicted_scales.values()
+        )
+        if len(self.samples) < self.target_samples:
+            return None
+        self.scale = float(np.median(self.samples))
+        return scaled_hand_model(hand_model, self.scale)
 
 
 def run_realtime(args: argparse.Namespace) -> None:
@@ -558,45 +322,156 @@ def run_realtime(args: argparse.Namespace) -> None:
         )
         model.eval()
         tracker = HandTracker(model, HandTrackerOpts())
-        detector = choose_bootstrap_detector(args)
-        state = TrackingStateMachine(
-            relocalize_interval=args.relocalize_interval,
-            max_failures=3,
+        detector = choose_bootstrap_detector(
+            args, calibration, crop_image_size=model.getInputImageSizes()
+        )
+        state = MultiHandTrackingCoordinator(
+            verify_interval=args.relocalize_interval,
+            search_interval=args.search_interval,
+            max_misses=args.max_detection_misses,
+            max_wrist_distance_mm=args.max_relock_distance_mm,
+            suspend_frames=args.suspend_frames,
+        )
+        palm_runtime = (
+            PalmRuntimeCoordinator(args.single_view_grace)
+            if isinstance(detector, PalmStereoBootstrapDetector)
+            else None
+        )
+        scale_calibrator = OnlineScaleCalibrator(args.scale_calibration_samples)
+        enhancer = (
+            cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+            if args.umetrack_enhance == "clahe"
+            else None
         )
         previous_tracking: Dict[int, SingleHandPose] = {}
+        previous_landmark_sets: Dict[int, np.ndarray] = {}
+        latest_view_detection_counts: Optional[Tuple[int, int]] = None
+        latest_reprojection_errors_px: Dict[int, float] = {}
+        latest_palm_roi_boxes: Dict[int, Dict[int, np.ndarray]] = {}
         previous_completion_time = time.perf_counter()
         smoothed_fps = 0.0
         for frame_idx, frame in enumerate(capture.frames()):
+            if palm_runtime is not None:
+                palm_runtime.begin_frame()
             input_frame = input_frame_from_stereo(frame, calibration)
-            bootstrap_tracking = previous_tracking
-            if state.should_detect(frame_idx):
-                detected_tracking = detector.detect(input_frame)
-                detected_tracking = accept_relocalization(
-                    previous_tracking, detected_tracking
+            tracking_input = input_frame
+            if enhancer is not None:
+                # Enhance only the tracker's input; the detector applies its
+                # own preprocessing on the rectified view.
+                tracking_input = InputFrame(
+                    views=[
+                        ViewData(
+                            image=enhancer.apply(view.image),
+                            camera=view.camera,
+                            camera_angle=view.camera_angle,
+                        )
+                        for view in input_frame.views
+                    ]
                 )
-                if detected_tracking:
-                    bootstrap_tracking = detected_tracking
-                    state.on_detection(True)
-                elif state.mode == TrackingMode.DETECTING:
-                    bootstrap_tracking = {}
+            detection_ran = state.should_detect(
+                frame_idx, len(previous_tracking)
+            ) or (
+                palm_runtime is not None
+                and palm_runtime.needs_recovery_detection
+            )
+            if detection_ran and palm_runtime is not None:
+                detected_tracking = detector.detect(
+                    input_frame,
+                    frame_index=frame_idx,
+                    known_hand_poses=previous_tracking,
+                )
+                palm_runtime.begin_detection(detector.last_metadata)
+            elif detection_ran:
+                detected_tracking = detector.detect(
+                    input_frame,
+                    frame_index=frame_idx,
+                    known_hand_landmarks=(
+                        previous_landmark_sets
+                        if len(previous_tracking) == 1
+                        else None
+                    ),
+                )
+            else:
+                detected_tracking = {}
+            if detection_ran:
+                latest_view_detection_counts = getattr(
+                    detector, "last_view_detection_counts", None
+                )
+                latest_reprojection_errors_px = dict(
+                    getattr(detector, "last_reprojection_errors_px", {})
+                )
+                latest_palm_roi_boxes = dict(
+                    getattr(detector, "last_roi_boxes", {})
+                )
+            confirmed = None
+            if detection_ran and previous_tracking:
+                view_detections = getattr(detector, "last_view_detections", None)
+                if view_detections is not None:
+                    if palm_runtime is not None:
+                        view_counts = confirmed_hand_view_counts(
+                            previous_tracking,
+                            view_detections,
+                            calibration.cameras,
+                            radius_px=args.confirm_radius_px,
+                        )
+                        confirmed = palm_runtime.filter_confirmed_views(view_counts)
+                    else:
+                        confirmed = confirmed_hand_indices(
+                            previous_tracking,
+                            view_detections,
+                            calibration.cameras,
+                            radius_px=args.confirm_radius_px,
+                        )
+            previous_hand_indices = set(previous_tracking)
+            bootstrap_tracking, dropped_hands = state.merge(
+                previous_tracking, detected_tracking, detection_ran, confirmed=confirmed
+            )
+            if dropped_hands:
+                tracker.reset_history(sorted(dropped_hands))
+            palm_seed_hands = (
+                (set(detected_tracking) - previous_hand_indices)
+                | (set(detected_tracking) & dropped_hands)
+                if palm_runtime is not None
+                else set()
+            )
 
             inference_start = time.perf_counter()
-            tracking_result = track_frame_safely(
-                tracker,
-                input_frame,
-                hand_model,
-                bootstrap_tracking,
-                calibration.camera_angles,
-                args.min_num_crops,
-            )
+            if bootstrap_tracking:
+                tracking_result = track_frame_safely(
+                    tracker,
+                    tracking_input,
+                    hand_model,
+                    bootstrap_tracking,
+                    calibration.camera_angles,
+                    args.min_num_crops,
+                    calibrate_scale=scale_calibrator.calibrating,
+                    palm_crop_cameras=(
+                        detector.last_crop_cameras
+                        if palm_runtime is not None
+                        else None
+                    ),
+                    palm_seed_hands=palm_seed_hands,
+                )
+            else:
+                tracking_result = TrackingResult()
             inference_ms = (time.perf_counter() - inference_start) * 1000.0
-            tracking_success = bool(tracking_result.hand_poses)
-            state.on_tracking(tracking_success)
-            if tracking_success:
-                previous_tracking = dict(tracking_result.hand_poses)
-            elif state.mode == TrackingMode.DETECTING:
-                previous_tracking = {}
+            previous_tracking = dict(tracking_result.hand_poses)
+            if palm_runtime is not None:
+                palm_runtime.update_states(
+                    previous_hands=previous_hand_indices,
+                    tracked_hands=set(previous_tracking),
+                    detection_ran=detection_ran,
+                    stereo_detected_hands=set(detected_tracking),
+                )
+            calibrated_model = scale_calibrator.observe(tracking_result, hand_model)
+            if calibrated_model is not None:
+                hand_model = calibrated_model
                 tracker.reset_history()
+                print(
+                    f"Hand scale calibrated: {scale_calibrator.scale:.4f} "
+                    f"({len(scale_calibrator.samples)} samples)",
+                    file=sys.stderr,
+                )
 
             now = time.perf_counter()
             instantaneous_fps = 1.0 / max(now - previous_completion_time, 1e-9)
@@ -610,15 +485,34 @@ def run_realtime(args: argparse.Namespace) -> None:
                 hand_idx: landmarks_from_hand_pose(hand_model, hand_pose, hand_idx)
                 for hand_idx, hand_pose in tracking_result.hand_poses.items()
             }
+            wrist_points = {
+                hand_idx: np.asarray(hand_pose.wrist_xform)[:3, 3]
+                for hand_idx, hand_pose in tracking_result.hand_poses.items()
+            }
+            wrist_separation = wrist_separation_mm(tracking_result.hand_poses)
+            previous_landmark_sets = landmark_sets
             if args.preview:
                 preview = make_preview_image(
                     frame,
                     input_frame,
                     tracking_result.num_views,
                     landmark_sets=landmark_sets,
-                    tracking_mode=state.mode.value,
+                    wrist_points=wrist_points,
+                    view_detection_counts=latest_view_detection_counts,
+                    reprojection_errors_px=latest_reprojection_errors_px,
+                    wrist_separation=wrist_separation,
+                    tracking_mode=state.mode(len(previous_tracking)).value,
                     fps=smoothed_fps,
                     inference_ms=inference_ms,
+                    palm_roi_boxes=latest_palm_roi_boxes,
+                    palm_states=(
+                        {
+                            hand_idx: state.value
+                            for hand_idx, state in palm_runtime.states.items()
+                        }
+                        if palm_runtime is not None
+                        else None
+                    ),
                 )
                 cv2.imshow(args.preview_window, preview)
                 key = cv2.waitKey(1) & 0xFF
@@ -632,10 +526,27 @@ def run_realtime(args: argparse.Namespace) -> None:
                             "frame": frame_idx,
                             "timestamp": max(frame.left_time, frame.right_time),
                             "timestamp_delta_ms": frame.timestamp_delta_ms,
-                            "tracking_mode": state.mode.value,
+                            "tracking_mode": state.mode(len(previous_tracking)).value,
+                            "hand_scale": scale_calibrator.scale,
                             "fps": smoothed_fps,
                             "inference_ms": inference_ms,
-                            **tracking_to_jsonable(tracking_result, hand_model),
+                            **diagnostics_to_jsonable(
+                                latest_view_detection_counts,
+                                latest_reprojection_errors_px,
+                                wrist_separation,
+                            ),
+                            **tracking_to_jsonable(
+                                tracking_result,
+                                hand_model,
+                                hand_metadata=(
+                                    {
+                                        hand_idx: palm_runtime.json_for_hand(hand_idx)
+                                        for hand_idx in tracking_result.hand_poses
+                                    }
+                                    if palm_runtime is not None
+                                    else None
+                                ),
+                            ),
                         },
                         separators=(",", ":"),
                     ),
@@ -657,27 +568,7 @@ def run_preview_only(args: argparse.Namespace) -> None:
     capture = make_stereo_capture(args)
     try:
         for frame_idx, frame in enumerate(capture.frames()):
-            left_camera = PinholePlaneCameraModel(
-                frame.left.shape[1],
-                frame.left.shape[0],
-                (1.0, 1.0),
-                (frame.left.shape[1] / 2.0, frame.left.shape[0] / 2.0),
-                [],
-            )
-            right_camera = PinholePlaneCameraModel(
-                frame.right.shape[1],
-                frame.right.shape[0],
-                (1.0, 1.0),
-                (frame.right.shape[1] / 2.0, frame.right.shape[0] / 2.0),
-                [],
-            )
-            input_frame = InputFrame(
-                views=[
-                    ViewData(image=frame.left, camera=left_camera, camera_angle=0.0),
-                    ViewData(image=frame.right, camera=right_camera, camera_angle=0.0),
-                ]
-            )
-            preview = make_preview_image(frame, input_frame, {})
+            preview = make_preview_image(frame, preview_input_frame(frame), {})
             cv2.imshow(args.preview_window, preview)
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
@@ -688,74 +579,6 @@ def run_preview_only(args: argparse.Namespace) -> None:
         capture.close()
         cv2.destroyWindow(args.preview_window)
 
-
-def make_stereo_capture(args: argparse.Namespace):
-    if args.source == "opencv":
-        return OpenCVStereoCapture(
-            args.left_camera,
-            args.right_camera,
-            width=args.width,
-            height=args.height,
-        )
-    if args.source == "realsense":
-        return RealSenseStereoCapture(
-            stream=args.realsense_stream,
-            width=args.width or args.realsense_width,
-            height=args.height or args.realsense_height,
-            fps=args.realsense_fps,
-        )
-    raise ValueError(f"Unsupported source: {args.source}")
-
-
-def run_realsense_preview(args: argparse.Namespace) -> None:
-    capture = RealSenseStereoCapture(
-        stream=args.realsense_stream,
-        width=args.width or args.realsense_width,
-        height=args.height or args.realsense_height,
-        fps=args.realsense_fps,
-    )
-    try:
-        for frame_idx, frame in enumerate(capture.frames()):
-            left_camera = PinholePlaneCameraModel(
-                frame.left.shape[1],
-                frame.left.shape[0],
-                (1.0, 1.0),
-                (frame.left.shape[1] / 2.0, frame.left.shape[0] / 2.0),
-                [],
-            )
-            right_camera = PinholePlaneCameraModel(
-                frame.right.shape[1],
-                frame.right.shape[0],
-                (1.0, 1.0),
-                (frame.right.shape[1] / 2.0, frame.right.shape[0] / 2.0),
-                [],
-            )
-            input_frame = InputFrame(
-                views=[
-                    ViewData(image=frame.left, camera=left_camera, camera_angle=0.0),
-                    ViewData(image=frame.right, camera=right_camera, camera_angle=0.0),
-                ]
-            )
-            preview = make_preview_image(frame, input_frame, {})
-            cv2.putText(
-                preview,
-                f"RealSense {args.realsense_stream} frame={frame_idx}",
-                (12, 52),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (0, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
-            cv2.imshow(args.preview_window, preview)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (27, ord("q")):
-                break
-            if args.max_frames and frame_idx + 1 >= args.max_frames:
-                break
-    finally:
-        capture.close()
-        cv2.destroyWindow(args.preview_window)
 
 
 def run_single_camera_preview(args: argparse.Namespace) -> None:
@@ -790,6 +613,26 @@ def run_single_camera_preview(args: argparse.Namespace) -> None:
         cv2.destroyWindow(args.preview_window)
 
 
+def preview_input_frame(frame: StereoFrame) -> InputFrame:
+    """Build display-only cameras; never use these for UmeTrack inference."""
+    cameras = [
+        PinholePlaneCameraModel(
+            image.shape[1],
+            image.shape[0],
+            (1.0, 1.0),
+            (image.shape[1] / 2.0, image.shape[0] / 2.0),
+            [],
+        )
+        for image in (frame.left, frame.right)
+    ]
+    return InputFrame(
+        [
+            ViewData(frame.left, cameras[0], 0.0),
+            ViewData(frame.right, cameras[1], 0.0),
+        ]
+    )
+
+
 def run_split_single_device_preview(args: argparse.Namespace) -> None:
     capture = OpenCVSingleCapture(
         args.left_camera,
@@ -799,27 +642,7 @@ def run_split_single_device_preview(args: argparse.Namespace) -> None:
     try:
         for frame_idx, (image, timestamp) in enumerate(capture.frames()):
             frame = split_side_by_side_frame(image, timestamp)
-            left_camera = PinholePlaneCameraModel(
-                frame.left.shape[1],
-                frame.left.shape[0],
-                (1.0, 1.0),
-                (frame.left.shape[1] / 2.0, frame.left.shape[0] / 2.0),
-                [],
-            )
-            right_camera = PinholePlaneCameraModel(
-                frame.right.shape[1],
-                frame.right.shape[0],
-                (1.0, 1.0),
-                (frame.right.shape[1] / 2.0, frame.right.shape[0] / 2.0),
-                [],
-            )
-            input_frame = InputFrame(
-                views=[
-                    ViewData(image=frame.left, camera=left_camera, camera_angle=0.0),
-                    ViewData(image=frame.right, camera=right_camera, camera_angle=0.0),
-                ]
-            )
-            preview = make_preview_image(frame, input_frame, {})
+            preview = make_preview_image(frame, preview_input_frame(frame), {})
             cv2.putText(
                 preview,
                 f"single device camera={args.left_camera} frame={frame_idx}",
@@ -906,12 +729,7 @@ def run_self_test() -> None:
     assert realsense_args.source == "realsense"
 
     calibration_config = _sample_calibration()
-    cameras = [_camera_from_config(camera_config) for camera_config in calibration_config["cameras"]]
-    calibration = RealSenseStereoCalibration(
-        cameras,
-        calibration_config["camera_angles"],
-        baseline_mm=64.0,
-    )
+    calibration = calibration_from_config(calibration_config)
     frame = StereoFrame(
         left=np.zeros((480, 640), dtype=np.uint8),
         right=np.zeros((480, 640), dtype=np.uint8),
@@ -956,12 +774,108 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--height", type=int)
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--min-num-crops", type=int, default=2)
-    parser.add_argument("--relocalize-interval", type=int, default=30)
+    parser.add_argument(
+        "--relocalize-interval",
+        type=int,
+        default=30,
+        help="Frames between verification detections with two hands tracked.",
+    )
+    parser.add_argument(
+        "--search-interval",
+        type=int,
+        default=10,
+        help="Frames between detections while searching for a second hand.",
+    )
+    parser.add_argument(
+        "--max-detection-misses",
+        type=int,
+        default=3,
+        help="Consecutive failed verifications before a tracked hand is dropped.",
+    )
+    parser.add_argument(
+        "--detection-confidence",
+        type=float,
+        default=0.3,
+        help=(
+            "Palm/MediaPipe detection confidence. Low values raise recall; "
+            "stereo gates filter the extra false positives."
+        ),
+    )
+    parser.add_argument(
+        "--stale-view-age",
+        type=int,
+        default=6,
+        help=(
+            "Pair a fresh single-view detection with one from up to this many "
+            "frames ago in the other view. 0 disables."
+        ),
+    )
+    parser.add_argument(
+        "--suspend-frames",
+        type=int,
+        default=60,
+        help=(
+            "Frames an occluded hand stays suspended for in-place resume "
+            "under its original index. 0 disables."
+        ),
+    )
+    parser.add_argument(
+        "--fisheye-exposure-us",
+        type=float,
+        help="Manual fisheye exposure in microseconds (disables auto-exposure).",
+    )
+    parser.add_argument(
+        "--fisheye-gain",
+        type=float,
+        help="Manual fisheye gain (used with --fisheye-exposure-us).",
+    )
+    parser.add_argument(
+        "--scale-calibration-samples",
+        type=int,
+        default=60,
+        help=(
+            "Skeleton scale samples to collect before locking a user-specific "
+            "hand model. 0 keeps the generic hand model."
+        ),
+    )
+    parser.add_argument(
+        "--umetrack-enhance",
+        choices=["none", "clahe"],
+        default="clahe",
+        help=(
+            "Contrast enhancement for the tracker's input images. CLAHE "
+            "measurably reduces duplicate tracks while hands cross."
+        ),
+    )
+    parser.add_argument(
+        "--detect-fov-deg",
+        type=float,
+        default=100.0,
+        help=(
+            "FOV of the rectified virtual-pinhole view used for hand "
+            "detection. Set to 0 to detect on the raw fisheye images."
+        ),
+    )
+    parser.add_argument(
+        "--confirm-radius-px",
+        type=float,
+        default=120.0,
+        help=(
+            "A tracked hand counts as verified when any single-view detection "
+            "lands within this pixel radius of its projected wrist."
+        ),
+    )
+    parser.add_argument(
+        "--max-relock-distance-mm",
+        type=float,
+        default=150.0,
+        help="Wrist distance beyond which a detection no longer confirms a track.",
+    )
     parser.add_argument(
         "--bootstrap",
-        choices=["manual", "mediapipe"],
-        default="manual",
-        help="Crop bootstrap strategy. Manual is for pipeline smoke tests.",
+        choices=["palm", "manual", "mediapipe"],
+        default="palm",
+        help="Crop bootstrap strategy. Palm is the production default.",
     )
     parser.add_argument("--bootstrap-hand", choices=["left", "right"], default="left")
     parser.add_argument("--bootstrap-z-mm", type=float, default=450.0)
@@ -969,12 +883,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hand",
         choices=["auto", "left", "right"],
         default="auto",
-        help="Single hand to initialize; auto uses MediaPipe handedness.",
+        help="Hand selection; auto allows MediaPipe to initialize both hands.",
     )
     parser.add_argument(
         "--mediapipe-model",
         help="Path to the MediaPipe hand_landmarker.task model.",
     )
+    parser.add_argument(
+        "--palm-model",
+        default=os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "mediapipe_hand_landmarker",
+                "models",
+                "hand_detector.tflite",
+            )
+        ),
+        help="Path to the extracted standalone hand_detector.tflite model.",
+    )
+    parser.add_argument("--palm-nms-iou", type=float, default=0.3)
+    parser.add_argument("--palm-roi-scale", type=float, default=2.0)
+    parser.add_argument(
+        "--palm-max-reprojection-error", type=float, default=12.0
+    )
+    parser.add_argument("--single-view-grace", type=int, default=6)
     parser.add_argument(
         "--max-reprojection-error",
         type=float,
@@ -1038,9 +971,6 @@ def main() -> None:
         return
     if args.single_camera_preview:
         run_single_camera_preview(args)
-        return
-    if args.source == "realsense" and args.preview_only:
-        run_realsense_preview(args)
         return
     if args.split_single_device:
         run_split_single_device_preview(args)
