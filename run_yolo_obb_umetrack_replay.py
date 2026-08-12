@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import numpy as np
+import cv2
 
 from lib.realtime.capture import StereoVideoCapture
 from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
@@ -59,6 +60,25 @@ def _valid_seed(seed: Any) -> bool:
     return isinstance(crops, Mapping) and set(crops) == {0, 1}
 
 
+def _validate_seed_payload(seed: Any) -> None:
+    if not _valid_seed(seed):
+        raise ValueError("seeded hand must contain both views")
+    detections = getattr(seed, "detections", None)
+    if detections is not None:
+        if set(detections) != {0, 1}:
+            raise ValueError("seed detections must contain both views")
+        for detection in detections.values():
+            corners = np.asarray(getattr(detection, "corners", detection))
+            if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
+                raise ValueError("seed OBB corners must be finite (4, 2)")
+    for name in ("landmarks", "pose"):
+        value = getattr(seed, name, None)
+        if value is not None:
+            arr = np.asarray(value)
+            if arr.shape != (21, 3) or not np.all(np.isfinite(arr)):
+                raise ValueError("seed landmarks must be finite with shape (21, 3)")
+
+
 def _validate_tracking(result: Any) -> None:
     poses = getattr(result, "hand_poses", result if isinstance(result, Mapping) else {})
     if not isinstance(poses, Mapping):
@@ -102,7 +122,14 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
         raw_seeds = runtime.bootstrap.seed(input_frame, detections, previous)
         allowed = set(runtime.coordinator.seedable_hands())
-        seeds = {int(k): v for k, v in raw_seeds.items() if int(k) in allowed and _valid_seed(v)}
+        seeds = {}
+        for key, value in raw_seeds.items():
+            hand = int(key)
+            if hand not in (0, 1):
+                raise ValueError("bootstrap returned invalid hand index")
+            if hand in allowed:
+                _validate_seed_payload(value)
+                seeds[hand] = value
         for hand in seeds:
             runtime.coordinator.accept_seed(hand)
     try:
@@ -152,9 +179,45 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"{label} does not exist: {path}")
     if args.min_num_crops <= 0:
         raise ValueError("--min-num-crops must be positive")
-    # Full construction is intentionally delegated to the project runtime; this
-    # lightweight entry point still validates all external paths before loading.
-    raise RuntimeError("real replay construction requires the UmeTrack environment")
+    from lib.realtime.calibration import load_stereo_calibration
+    from run_realtime_stereo import input_frame_from_stereo, load_generic_hand_model
+    from lib.models.model_loader import load_pretrained_model
+    from lib.tracker.tracker import HandTracker, HandTrackerOpts
+
+    calibration = load_stereo_calibration(args.calibration)
+    root = str(Path(__file__).parent)
+    hand_model = load_generic_hand_model(root)
+    pose_model_path = str(Path(root) / "pretrained_models" / "pretrained_weights.torch")
+    tracker = HandTracker(load_pretrained_model(pose_model_path), HandTrackerOpts())
+    detector = YoloObbDetector(args.model)
+    bootstrap = YoloStereoBootstrap(margin=args.margin, output_size=tuple(map(int, tracker._input_size)))
+    runtime = ReplayRuntime(
+        detector, bootstrap,
+        YoloTrackingCoordinator(args.search_interval, args.verify_interval, args.anomalies),
+        tracker, hand_model, calibration,
+        input_frame_from_stereo, tuple(calibration.camera_angles), args.min_num_crops,
+    )
+    capture = writer = records = None
+    try:
+        capture = StereoVideoCapture(args.left_video, args.right_video)
+        writer = cv2.VideoWriter(str(args.output), cv2.VideoWriter_fourcc(*"mp4v"),
+                                 float(getattr(capture, "_fps", 30.0)), (1696, 800))
+        if not writer.isOpened():
+            raise RuntimeError(f"Could not open output video {args.output}")
+        records = Path(args.json_output).open("w", encoding="utf-8")
+        for index, frame in enumerate(capture.frames()):
+            result = process_frame(runtime, index, frame)
+            side = np.concatenate((frame.left, frame.right), axis=1)
+            writer.write(cv2.cvtColor(side, cv2.COLOR_GRAY2BGR))
+            records.write(json.dumps(result.to_jsonable(), sort_keys=True) + "\n")
+        return 0
+    finally:
+        if capture is not None:
+            capture.close()
+        if writer is not None:
+            writer.release()
+        if records is not None:
+            records.close()
 
 
 if __name__ == "__main__":
