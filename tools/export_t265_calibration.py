@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Callable
+from typing import Callable, Optional, Union
 
 import numpy as np
 
@@ -61,13 +61,15 @@ def _validate_calibration(calibration, width: int, height: int) -> None:
         rotation = xf[:3, :3]
         if not np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-3):
             raise ValueError(f"calibration extrinsics for camera {index} have invalid rotation")
+        if not math.isclose(float(np.linalg.det(rotation)), 1.0, abs_tol=1e-3):
+            raise ValueError(f"calibration extrinsics for camera {index} have invalid rotation")
 
 
 def export_calibration(
-    destination: str | os.PathLike[str],
+    destination: Union[str, os.PathLike],
     *,
     force: bool = False,
-    capture_factory: Callable[..., object] | None = None,
+    capture_factory: Optional[Callable[..., object]] = None,
     width: int = 848,
     height: int = 800,
     fps: int = 30,
@@ -126,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[list] = None) -> int:
     args = build_parser().parse_args(argv)
     export_calibration(args.output, force=args.force, fps=args.fps)
     print(f"Exported native 848x800 T265 calibration to {args.output}")
