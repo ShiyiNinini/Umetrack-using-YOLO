@@ -430,6 +430,18 @@ class ReplayMatrixTests(unittest.TestCase):
         second = evaluate_watchdog({0: points, 1: points}, {0: good, 1: bad}, image_size={0: (848, 800), 1: (848, 800)})
         self.assertTrue(first.valid); self.assertFalse(second.valid)
 
+    def test_associated_obbs_feed_actual_watchdog_measurement(self):
+        import run_yolo_obb_umetrack_replay as replay
+        from lib.realtime.yolo_state import evaluate_watchdog
+        good = np.array([[190,190],[210,190],[210,210],[190,210]], float)
+        left = type("D", (), {"corners": good})(); right = type("D", (), {"corners": good})()
+        pair = type("Pair", (), {"left": left, "right": right})()
+        rt = self.runtime([{}], {})
+        with patch.object(replay, "associate_stereo_detections", return_value=(pair,)), patch.object(replay, "assign_hand_identities", return_value=((0, pair),)):
+            obbs = replay._associate_current_obbs(rt, [[left], [right]], {})
+        measurement = evaluate_watchdog({0: good, 1: good}, {v: d.corners for v, d in obbs[0].items()}, image_size={0: (848,800), 1: (848,800)})
+        self.assertTrue(measurement.valid)
+
 
 if __name__ == "__main__":
     unittest.main()
