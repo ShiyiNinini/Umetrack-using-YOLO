@@ -8,6 +8,7 @@ import numpy as np
 
 import lib.realtime.geometry as stereo_geometry
 import lib.realtime.obb_crop as obb_crop
+from lib.realtime.yolo_state import HandLifecycle, WatchdogMeasurement, bbox_iou
 from lib.realtime.yolo_obb import (
     EXPECTED_NAMES,
     ObbDetection,
@@ -64,6 +65,20 @@ class FakeModel:
 
 
 class YoloObbPipelineTests(unittest.TestCase):
+    def test_yolo_watchdog_measurement_is_frozen_and_jsonable(self):
+        measurement = WatchdogMeasurement(
+            matching_views=2,
+            min_projected_iou=0.5,
+            normalized_center_distance=0.1,
+            wrist_jump_mm=2.0,
+            outside_ratio=0.0,
+            valid=True,
+            reason="ok",
+        )
+        self.assertEqual(measurement.to_jsonable()["decision"]["valid"], True)
+        with self.assertRaises((AttributeError, TypeError)):
+            measurement.valid = False
+        self.assertEqual(HandLifecycle.TRACKING.value, "tracking")
     def _source_camera(self):
         transform = np.eye(4, dtype=np.float64)
         transform[:3, 3] = (17.0, -4.0, 9.0)
