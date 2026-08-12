@@ -24,7 +24,7 @@ from lib.realtime.yolo_bootstrap import associate_stereo_detections, assign_hand
 from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 
 
-DEFAULT_MODEL = "/Users/nishiyi/Documents/FYP/best.pt"
+DEFAULT_MODEL = str(Path(__file__).resolve().parent / "best.pt")
 
 
 def _jsonable(value: Any) -> Any:
@@ -173,11 +173,8 @@ def _associate_current_obbs(runtime: ReplayRuntime, detections: Any, previous: M
     cameras = getattr(runtime.calibration, "cameras", None)
     if cameras is None or not isinstance(detections, (list, tuple)) or len(detections) != 2:
         return {}
-    try:
-        pairs = associate_stereo_detections(cameras, detections)
-        return {int(hand): {0: pair.left, 1: pair.right} for hand, pair in assign_hand_identities(pairs, previous)}
-    except (ValueError, np.linalg.LinAlgError):
-        return {}
+    pairs = associate_stereo_detections(cameras, detections)
+    return {int(hand): {0: pair.left, 1: pair.right} for hand, pair in assign_hand_identities(pairs, previous)}
 
 
 def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -> FrameResult:

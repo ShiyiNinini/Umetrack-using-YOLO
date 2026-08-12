@@ -147,7 +147,7 @@ class ReplayRuntimeTests(unittest.TestCase):
 
     def test_parser_defaults(self):
         args = build_parser().parse_args(["--left-video", "l", "--right-video", "r", "--calibration", "c", "--output", "o", "--json-output", "j"])
-        self.assertEqual(args.model, "/Users/nishiyi/Documents/FYP/best.pt")
+        self.assertEqual(args.model, str(Path(__file__).resolve().parents[1] / "best.pt"))
         self.assertEqual((args.min_num_crops, args.search_interval, args.verify_interval, args.anomalies, args.margin), (2, 10, 30, 3, 1.4))
 
     def test_yolo_runs_once_then_not_on_unscheduled_frame(self):
@@ -295,11 +295,12 @@ class ReplayMatrixTests(unittest.TestCase):
 
     def test_join_both_directions_and_single_track_call(self):
         for initial, joined in [({0: self.pose()}, {0: self.pose(), 1: self.pose()}), ({1: self.pose()}, {0: self.pose(), 1: self.pose()})]:
-            outputs = [joined, joined]
+            outputs = [initial, joined]
             seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4,2)), 1: np.zeros((4,2))}})()
             rt = self.runtime(outputs, {1: seed} if 1 not in initial else {0: seed})
             # no calibrated projection for object crop fakes: verify tracking call contract only
-            rt.calibration = self.Cal()
+            rt.calibration = self.Cal(); rt.coordinator.states = {0: "tracking" if 0 in initial else "absent", 1: "tracking" if 1 in initial else "absent"}
+            rt.coordinator.should_detect = lambda i, tracked: i == 1
             process_frame(rt, 0, self.frame()); process_frame(rt, 1, self.frame())
             self.assertEqual(rt.tracker.track_calls, 2)
 
