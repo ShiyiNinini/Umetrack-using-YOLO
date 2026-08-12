@@ -149,6 +149,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         runtime.tracker.reset_history(sorted(lost))
     for hand in poses:
         runtime.coordinator.mark_tracked(int(hand))
+        # Watchdog observations are meaningful only on detector verification
+        # frames; tracking-only frames must not advance anomaly streaks.
+        if run_yolo and hasattr(runtime.coordinator, "observe"):
+            runtime.coordinator.observe(int(hand), True, "ok")
     runtime.previous_poses = poses
     fr = FrameResult(frame_index, run_yolo, poses, seeds)
     runtime.frame_results.append(fr)
