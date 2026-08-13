@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 import argparse
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -29,15 +30,27 @@ DEFAULT_MODEL = str(Path(__file__).resolve().parent / "best.pt")
 
 
 def _jsonable(value: Any) -> Any:
+    """Convert replay records to strict JSON-native values.
+
+    Replay diagnostics can contain NumPy scalars/arrays and integer-keyed
+    mappings.  Keep this conversion at the record boundary so the JSONL
+    writer never receives a NumPy value (or silently emits NaN/Infinity).
+    """
     if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, (np.integer, np.floating, np.bool_)):
-        return value.item()
+        return _jsonable(value.tolist())
+    if isinstance(value, np.generic):
+        return _jsonable(value.item())
     if isinstance(value, Mapping):
         return {str(k): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
-    return value
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite value is not JSON serializable")
+        return value
+    raise TypeError(f"unsupported non-JSON-native value: {type(value).__name__}")
 
 
 def _normalize_writer_frame(frame: np.ndarray) -> np.ndarray:
@@ -62,9 +75,9 @@ class FrameResult:
     error: str | None = None
 
     def to_jsonable(self) -> dict[str, Any]:
-        return {"frame_index": self.frame_index, "detection_ran": self.detection_ran,
-                "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
-                "error": self.error, "diagnostics": _jsonable(self.diagnostics)}
+        return _jsonable({"frame_index": self.frame_index, "detection_ran": self.detection_ran,
+                          "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
+                          "error": self.error, "diagnostics": self.diagnostics})
 
 FrameDiagnostics = FrameResult
 

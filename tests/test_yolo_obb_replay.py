@@ -424,6 +424,27 @@ class ReplayMatrixTests(unittest.TestCase):
         payload = json.dumps(result.to_jsonable(), allow_nan=False)
         self.assertIn("points", payload)
 
+    def test_frame_result_serializes_numpy_scalars_at_boundary(self):
+        import json
+        result = FrameResult(
+            np.int64(7),
+            np.bool_(True),
+            tracked_hands={np.int64(0): object()},
+            seeds={np.int64(1): object()},
+            diagnostics={"score": np.float64(0.5), "raw": {np.int64(2): np.int64(3)}},
+        )
+        payload = result.to_jsonable()
+        self.assertEqual(json.loads(json.dumps(payload, allow_nan=False))["frame_index"], 7)
+        self.assertEqual(payload["tracked_hands"], [0])
+        self.assertEqual(payload["seeded_hands"], [1])
+        self.assertEqual(payload["diagnostics"]["raw"]["2"], 3)
+
+    def test_frame_result_rejects_nonfinite_and_unsupported_diagnostics(self):
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            FrameResult(0, True, diagnostics={"score": np.float64(np.nan)}).to_jsonable()
+        with self.assertRaisesRegex(TypeError, "unsupported"):
+            FrameResult(0, True, diagnostics={"raw": object()}).to_jsonable()
+
     def test_tracked_hand_verification_without_seed_uses_real_watchdog_and_stays_tracking(self):
         from lib.realtime.yolo_state import evaluate_watchdog
         outputs = [{0: self.pose()}]
