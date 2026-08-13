@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Realtime native T265 YOLO-OBB bootstrap and UmeTrack tracking."""
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from lib.realtime.capture import RealSenseStereoCapture
+from lib.realtime.calibration import load_stereo_calibration
+from lib.realtime.yolo_obb import YoloObbDetector
+from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+from lib.realtime.yolo_state import YoloTrackingCoordinator, evaluate_watchdog
+from lib.realtime.overlay import make_preview_image, render_yolo_detections
+from lib.tracker.tracker import HandTracker, HandTrackerOpts
+
+from run_yolo_obb_umetrack_replay import (
+    DEFAULT_MODEL, FrameResult, ReplayRuntime, _landmarks_for_pose,
+    process_frame,
+)
+
+FrameDiagnostics = FrameResult
+
+
+def _input_frame(frame, calibration):
+    from run_realtime_stereo import input_frame_from_stereo
+    return input_frame_from_stereo(frame, calibration)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--calibration", required=True, help="T265 stereo calibration JSON")
+    parser.add_argument("--yolo-model", default=DEFAULT_MODEL, help="Ultralytics OBB model (default: project best.pt)")
+    parser.add_argument("--max-frames", type=_positive_int, default=None)
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")
+    parser.add_argument("--search-interval", type=_positive_int, default=10)
+    parser.add_argument("--verify-interval", type=_positive_int, default=30)
+    parser.add_argument("--anomalies", type=_positive_int, default=3)
+    parser.add_argument("--margin", type=float, default=1.4)
+    parser.add_argument("--min-num-crops", type=_positive_int, default=2)
+    parser.add_argument("--realsense-fps", type=_positive_int, default=30)
+    parser.add_argument("--exposure-us", type=float, default=None)
+    parser.add_argument("--gain", type=float, default=None)
+    return parser
+
+
+def _positive_int(value: Any) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if result <= 0 or str(value).strip() != str(result):
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return result
+
+
+def _make_runtime(args, calibration):
+    from lib.models.model_loader import load_pretrained_model
+    from run_realtime_stereo import load_generic_hand_model
+    root = str(Path(__file__).resolve().parent)
+    hand_model = load_generic_hand_model(root)
+    tracker = HandTracker(load_pretrained_model(str(Path(root) / "pretrained_models" / "pretrained_weights.torch")), HandTrackerOpts())
+    detector = YoloObbDetector(args.yolo_model)
+    bootstrap = YoloStereoBootstrap(margin=args.margin, output_size=tuple(map(int, tracker._input_size)))
+    runtime = ReplayRuntime(
+        detector, bootstrap,
+        YoloTrackingCoordinator(args.search_interval, args.verify_interval, args.anomalies),
+        tracker, hand_model, calibration, _input_frame,
+        tuple(calibration.camera_angles), args.min_num_crops,
+    )
+    def watchdog(detections, observation, frame):
+        if not observation or not observation.get("projected") or not observation.get("obbs"):
+            return False, "missing_projection_observations"
+        sizes = {0: (frame.left.shape[1], frame.left.shape[0]), 1: (frame.right.shape[1], frame.right.shape[0])}
+        m = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
+        return m.valid, m.reason
+    runtime.watchdog_fn = watchdog
+    return runtime
+
+
+def _preview(frame, runtime, result, fps):
+    input_frame = _input_frame(frame, runtime.calibration)
+    landmarks = {}
+    for hand, pose in result.tracked_hands.items():
+        value = _landmarks_for_pose(runtime.hand_model, pose, int(hand))
+        if value is not None:
+            landmarks[int(hand)] = value
+    counts = {h: 1 for h in landmarks}
+    image = make_preview_image(frame, input_frame, counts, landmark_sets=landmarks,
+                               tracking_mode="yolo-obb", fps=fps)
+    # Overlay detector polygons onto the already annotated SBS image.
+    views = render_yolo_detections([frame.left, frame.right], result.detections,
+                                   detection_frame=result.detection_ran)
+    for offset, view in ((0, views[0]), (frame.left.shape[1], views[1])):
+        if view.ndim == 2:
+            view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
+        h, w = view.shape[:2]
+        image[:h, offset:offset + w] = np.maximum(image[:h, offset:offset + w], view)
+    return image
+
+
+def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_output=False):
+    records = []
+    started = time.perf_counter()
+    try:
+        iterator = capture.frames()
+        if max_frames is not None:
+            iterator = itertools.islice(iterator, max_frames)
+        for index, frame in enumerate(iterator):
+            if frame.left.shape != (800, 848) or frame.right.shape != (800, 848):
+                raise ValueError("RealSense native fisheye frames must be exactly 848x800")
+            result = process_frame(runtime, index, frame)
+            if json_output:
+                record = result.to_jsonable()
+                records.append(record)
+                print(json.dumps(record, sort_keys=True, allow_nan=False))
+            if preview:
+                image = _preview(frame, runtime, result, (index + 1) / max(time.perf_counter() - started, 1e-9))
+                cv2.imshow("YOLO OBB UmeTrack realtime", image)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                if key == ord("s"):
+                    cv2.imwrite("yolo_umetrack_realtime.png", image)
+                if key == ord("r"):
+                    runtime.previous_poses.clear()
+                    if hasattr(runtime.tracker, "reset_history"):
+                        runtime.tracker.reset_history([0, 1])
+                    for hand in (0, 1):
+                        if hasattr(runtime.coordinator, "mark_absent"):
+                            runtime.coordinator.mark_absent(hand)
+        return records
+    finally:
+        try:
+            capture.close()
+        finally:
+            if preview:
+                cv2.destroyAllWindows()
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    if not Path(args.calibration).is_file():
+        raise FileNotFoundError(args.calibration)
+    if not Path(args.yolo_model).is_file():
+        raise FileNotFoundError(args.yolo_model)
+    calibration = load_stereo_calibration(args.calibration)
+    capture = RealSenseStereoCapture(stream="infrared", width=848, height=800,
+                                     fps=args.realsense_fps, exposure_us=args.exposure_us, gain=args.gain)
+    runtime = _make_runtime(args, calibration)
+    run_capture_loop(capture, runtime, max_frames=args.max_frames,
+                     preview=args.preview, json_output=args.json_output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

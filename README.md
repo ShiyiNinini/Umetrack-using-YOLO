@@ -228,6 +228,24 @@ On macOS, camera and MediaPipe Metal access may be unavailable from sandboxed
 shells even when USB enumeration works. Run the command from Terminal if a
 sandbox reports zero devices or cannot create a Metal graphics service.
 
+### YOLO OBB realtime T265 mode
+
+The isolated `run_yolo_obb_umetrack_realtime.py` entrypoint uses native 848x800
+T265 fisheye frames, a required stereo calibration JSON, and the project OBB
+model. It performs YOLO-only discovery/recovery and keeps UmeTrack temporal
+poses between detector frames:
+
+```bash
+conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
+  --calibration /Users/nishiyi/Documents/FYP/t265_calibration.json \
+  --yolo-model /Users/nishiyi/Documents/FYP/best.pt \
+  --preview --json-output --max-frames 120
+```
+
+Preview controls are `S` (save a frame), `R` (reserved for future reset), and
+`Q`/`Esc` (quit). Without `--preview`, JSON records are printed only when
+`--json-output` is supplied. This command does not invoke the MediaPipe path.
+
 
 
 ## Results
