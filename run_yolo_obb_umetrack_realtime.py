@@ -180,15 +180,17 @@ def main(argv=None) -> int:
         raise FileNotFoundError(args.yolo_model)
     calibration = load_stereo_calibration(args.calibration)
     capture = None
+    loop_started = False
     try:
         capture = RealSenseStereoCapture(stream="infrared", width=848, height=800,
                                          fps=args.realsense_fps, exposure_us=args.exposure_us, gain=args.gain)
         _validate_calibration(calibration, capture.calibration)
         runtime = _make_runtime(args, calibration)
+        loop_started = True
         run_capture_loop(capture, runtime, max_frames=args.max_frames,
                          preview=args.preview, json_output=args.json_output)
     except Exception:
-        if capture is not None:
+        if capture is not None and not loop_started:
             capture.close()
         raise
     return 0
