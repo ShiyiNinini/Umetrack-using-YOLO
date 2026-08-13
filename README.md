@@ -242,7 +242,7 @@ conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
   --preview --json-output --max-frames 120
 ```
 
-Preview controls are `S` (save a frame), `R` (reserved for future reset), and
+Preview controls are `S` (save a frame), `R` (reset hand tracking), and
 `Q`/`Esc` (quit). Without `--preview`, JSON records are printed only when
 `--json-output` is supplied. This command does not invoke the MediaPipe path.
 
