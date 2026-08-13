@@ -353,7 +353,7 @@ class ReplayMatrixTests(unittest.TestCase):
             instances = []
             def __init__(self, *a): self.writes = 0; self.released = False; Writer.instances.append(self)
             def isOpened(self): return True
-            def write(self, image): self.writes += 1
+            def write(self, image): self.writes += 1; self.last_image = image
             def release(self): self.released = True
         result = type("R", (), {"detections": [], "detection_ran": False, "to_jsonable": lambda s: {"ok": 1}})()
         class Records:
@@ -378,6 +378,7 @@ class ReplayMatrixTests(unittest.TestCase):
                 common = ["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(out), "--json-output", str(js)]
                 self.assertEqual(replay.main(common + ["--max-frames", "1"]), 0)
                 self.assertEqual(Writer.instances[-1].writes, 1)
+                self.assertEqual(Writer.instances[-1].last_image.shape, (800, 1696, 3))
                 self.assertEqual(len(Records.instance.lines), 1)
                 self.assertEqual(Capture.instances[-1].reads, 1)
                 self.assertTrue(Writer.instances[-1].released)
@@ -547,6 +548,89 @@ class ReplayMatrixTests(unittest.TestCase):
             with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt, "lib.tracker.tracker": fake_tracker, "lib.models.model_loader": fake_loader, "lib.realtime.overlay": fake_overlay}), patch.object(replay, "StereoVideoCapture", Capture), patch.object(replay.cv2, "VideoWriter", Writer), patch.object(replay, "process_frame", return_value=result), patch("pathlib.Path.open", return_value=Records()), patch("lib.realtime.calibration.load_stereo_calibration", return_value=type("C", (), {"camera_angles": [0., 0.]})()), patch.object(replay, "YoloObbDetector", return_value=object()), patch.object(replay, "YoloStereoBootstrap", return_value=object()), patch("lib.tracker.tracker.HandTracker"):
                 replay.main(["--left-video", str(paths[0]), "--right-video", str(paths[1]), "--calibration", str(paths[2]), "--model", str(paths[3]), "--output", str(Path(td)/"out.mp4"), "--json-output", str(Path(td)/"out.jsonl")])
         self.assertEqual(Writer.instances[-1].args[-1], (1400, 600))
+
+    def test_main_writer_preserves_rendered_bgr_frames(self):
+        import run_yolo_obb_umetrack_replay as replay
+
+        class Capture:
+            def __init__(self, *args):
+                self._fps = 30.0
+
+            def frames(self):
+                image = np.zeros((12, 16), np.uint8)
+                yield type("F", (), {"left": image, "right": image})()
+
+            def close(self):
+                pass
+
+        class Writer:
+            image = None
+
+            def __init__(self, *args):
+                self.released = False
+
+            def isOpened(self):
+                return True
+
+            def write(self, image):
+                Writer.image = image
+
+            def release(self):
+                self.released = True
+
+        result = type("R", (), {"detections": [[object()], []], "detection_ran": True,
+                                "to_jsonable": lambda self: {"ok": 1}})()
+
+        class Records:
+            def write(self, value):
+                pass
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = [Path(td) / name for name in ("left", "right", "cal", "model")]
+            for path in paths:
+                path.touch()
+            output, json_output = Path(td) / "out.mp4", Path(td) / "out.jsonl"
+            fake_rt = types.ModuleType("run_realtime_stereo")
+            fake_rt.input_frame_from_stereo = lambda frame, calibration: frame
+            fake_rt.load_generic_hand_model = lambda root: object()
+            fake_tracker = types.ModuleType("lib.tracker.tracker")
+            fake_tracker.HandTracker = type("HT", (), {"_input_size": (8, 8), "__init__": lambda self, *args: None})
+            fake_tracker.HandTrackerOpts = type("HO", (), {})
+            fake_loader = types.ModuleType("lib.models.model_loader")
+            fake_loader.load_pretrained_model = lambda path: object()
+            fake_overlay = types.ModuleType("lib.realtime.overlay")
+            fake_overlay.render_yolo_detections = lambda images, detections, detection_frame=False: [
+                np.repeat(image[..., None], 3, axis=2) for image in images
+            ]
+            import lib.tracker as tracker_package
+            tracker_package.tracker = fake_tracker
+            with patch.dict(sys.modules, {"run_realtime_stereo": fake_rt,
+                                           "lib.tracker.tracker": fake_tracker,
+                                           "lib.models.model_loader": fake_loader,
+                                           "lib.realtime.overlay": fake_overlay}), \
+                 patch.object(replay, "StereoVideoCapture", Capture), \
+                 patch.object(replay.cv2, "VideoWriter", Writer), \
+                 patch.object(replay, "process_frame", return_value=result), \
+                 patch("pathlib.Path.open", return_value=Records()), \
+                 patch("lib.realtime.calibration.load_stereo_calibration",
+                       return_value=type("C", (), {"camera_angles": [0.0, 0.0]})()), \
+                 patch.object(replay, "YoloObbDetector", return_value=object()), \
+                 patch.object(replay, "YoloStereoBootstrap", return_value=object()), \
+                 patch("lib.tracker.tracker.HandTracker"):
+                replay.main(["--left-video", str(paths[0]), "--right-video", str(paths[1]),
+                             "--calibration", str(paths[2]), "--model", str(paths[3]),
+                             "--output", str(output), "--json-output", str(json_output)])
+
+        self.assertEqual(Writer.image.shape, (12, 32, 3))
+
+    def test_writer_frame_normalization_rejects_malformed_channels(self):
+        import run_yolo_obb_umetrack_replay as replay
+
+        with self.assertRaisesRegex(ValueError, "grayscale or BGR"):
+            replay._normalize_writer_frame(np.zeros((4, 4, 4), np.uint8))
 
 
 if __name__ == "__main__":

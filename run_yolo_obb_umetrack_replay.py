@@ -40,6 +40,17 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _normalize_writer_frame(frame: np.ndarray) -> np.ndarray:
+    """Return a VideoWriter-compatible BGR frame from rendered views."""
+    if not isinstance(frame, np.ndarray):
+        raise ValueError("rendered output frame must be grayscale or BGR")
+    if frame.ndim == 2:
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    if frame.ndim == 3 and frame.shape[2] == 3:
+        return frame
+    raise ValueError("rendered output frame must be grayscale or BGR")
+
+
 @dataclass
 class FrameResult:
     frame_index: int
@@ -383,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
             views = render_yolo_detections([frame.left, frame.right], result.detections,
                                            detection_frame=result.detection_ran)
             side = np.concatenate(views, axis=1)
-            writer.write(cv2.cvtColor(side, cv2.COLOR_GRAY2BGR))
+            writer.write(_normalize_writer_frame(side))
             records.write(json.dumps(result.to_jsonable(), sort_keys=True) + "\n")
         return 0
     finally:
