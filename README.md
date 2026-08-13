@@ -235,6 +235,10 @@ T265 fisheye frames, a required stereo calibration JSON, and the project OBB
 model. It performs YOLO-only discovery/recovery and keeps UmeTrack temporal
 poses between detector frames:
 
+The JSON must describe two `KANNALA_BRANDT4` cameras at native `848x800`.
+Startup compares every intrinsic/distortion/extrinsic value against the active
+T265 factory calibration and refuses mismatched or generic pinhole calibration.
+
 ```bash
 conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
   --calibration /Users/nishiyi/Documents/FYP/t265_calibration.json \

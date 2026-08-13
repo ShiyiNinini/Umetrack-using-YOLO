@@ -14,6 +14,7 @@ import numpy as np
 
 from lib.realtime.capture import RealSenseStereoCapture
 from lib.realtime.calibration import load_stereo_calibration
+from lib.realtime.calibration import KannalaBrandt4CameraModel
 from lib.realtime.yolo_obb import YoloObbDetector
 from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 from lib.realtime.yolo_state import YoloTrackingCoordinator, evaluate_watchdog
@@ -26,6 +27,29 @@ from run_yolo_obb_umetrack_replay import (
 )
 
 FrameDiagnostics = FrameResult
+
+
+def _validate_calibration(configured, factory) -> None:
+    """Require native T265 KB4 calibration and agreement with device factory data."""
+    if not configured or len(getattr(configured, "cameras", ())) != 2:
+        raise ValueError("stereo calibration must contain exactly two cameras")
+    if not factory or len(getattr(factory, "cameras", ())) != 2:
+        raise ValueError("RealSense factory calibration is unavailable")
+    for index, (expected, actual) in enumerate(zip(configured.cameras, factory.cameras)):
+        if not isinstance(expected, KannalaBrandt4CameraModel) or not isinstance(actual, KannalaBrandt4CameraModel):
+            raise ValueError("T265 realtime inference requires KANNALA_BRANDT4 intrinsics")
+        for name in ("width", "height"):
+            if int(getattr(expected, name)) != int(getattr(actual, name)):
+                raise ValueError(f"calibration camera {index} {name} mismatch")
+        arrays = (("f", expected.f, actual.f), ("c", expected.c, actual.c),
+                  ("coeffs", expected.coeffs, actual.coeffs),
+                  ("camera_to_world_xf", expected.camera_to_world_xf, actual.camera_to_world_xf))
+        for name, left, right in arrays:
+            a, b = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
+            if a.shape != b.shape or not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)):
+                raise ValueError(f"calibration camera {index} {name} is non-finite or malformed")
+            if not np.allclose(a, b, rtol=1e-4, atol=1e-3):
+                raise ValueError(f"calibration camera {index} {name} mismatch")
 
 
 def _input_frame(frame, calibration):
@@ -93,11 +117,14 @@ def _preview(frame, runtime, result, fps):
         if value is not None:
             landmarks[int(hand)] = value
     counts = {h: 1 for h in landmarks}
+    states = {int(hand): str(runtime.coordinator.get_state(int(hand)).value if hasattr(runtime.coordinator.get_state(int(hand)), "value") else runtime.coordinator.get_state(int(hand))) for hand in (0, 1) if hand in result.tracked_hands or hand in result.seeds}
+    roi_sources = {int(hand): ("yolo" if hand in result.seeds else "previous_pose") for hand in states}
     image = make_preview_image(frame, input_frame, counts, landmark_sets=landmarks,
                                tracking_mode="yolo-obb", fps=fps)
     # Overlay detector polygons onto the already annotated SBS image.
     views = render_yolo_detections([frame.left, frame.right], result.detections,
-                                   detection_frame=result.detection_ran)
+                                   detection_frame=result.detection_ran,
+                                   states=states, roi_sources=roi_sources)
     for offset, view in ((0, views[0]), (frame.left.shape[1], views[1])):
         if view.ndim == 2:
             view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
@@ -152,11 +179,18 @@ def main(argv=None) -> int:
     if not Path(args.yolo_model).is_file():
         raise FileNotFoundError(args.yolo_model)
     calibration = load_stereo_calibration(args.calibration)
-    capture = RealSenseStereoCapture(stream="infrared", width=848, height=800,
-                                     fps=args.realsense_fps, exposure_us=args.exposure_us, gain=args.gain)
-    runtime = _make_runtime(args, calibration)
-    run_capture_loop(capture, runtime, max_frames=args.max_frames,
-                     preview=args.preview, json_output=args.json_output)
+    capture = None
+    try:
+        capture = RealSenseStereoCapture(stream="infrared", width=848, height=800,
+                                         fps=args.realsense_fps, exposure_us=args.exposure_us, gain=args.gain)
+        _validate_calibration(calibration, capture.calibration)
+        runtime = _make_runtime(args, calibration)
+        run_capture_loop(capture, runtime, max_frames=args.max_frames,
+                         preview=args.preview, json_output=args.json_output)
+    except Exception:
+        if capture is not None:
+            capture.close()
+        raise
     return 0
 
 

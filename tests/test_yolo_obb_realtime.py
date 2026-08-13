@@ -50,6 +50,39 @@ class RealtimeEntrypointTests(unittest.TestCase):
         from run_yolo_obb_umetrack_realtime import run_capture_loop
         self.assertTrue(callable(run_capture_loop))
 
+    def test_calibration_validation_rejects_non_kb4_and_factory_mismatch(self):
+        from run_yolo_obb_umetrack_realtime import _validate_calibration
+        bad = SimpleNamespace(cameras=[SimpleNamespace(width=848, height=800), SimpleNamespace(width=848, height=800)])
+        with self.assertRaisesRegex(ValueError, "KANNALA_BRANDT4"):
+            _validate_calibration(bad, bad)
+
+    def test_preview_passes_hand_states_and_roi_sources_to_obb_renderer(self):
+        from run_yolo_obb_umetrack_realtime import _preview
+        frame = SimpleNamespace(left=np.zeros((800, 848), np.uint8), right=np.zeros((800, 848), np.uint8))
+        camera = SimpleNamespace(width=848, height=800)
+        runtime = SimpleNamespace(calibration=SimpleNamespace(cameras=[camera, camera], camera_angles=[0.0, 0.0]), hand_model=object(), coordinator=SimpleNamespace(get_state=lambda h: "tracking"))
+        result = SimpleNamespace(tracked_hands={}, seeds={}, detections=[[], []], detection_ran=True)
+        with patch("run_yolo_obb_umetrack_realtime.make_preview_image", return_value=np.zeros((800, 1696, 3), np.uint8)), patch("run_yolo_obb_umetrack_realtime.render_yolo_detections", return_value=[np.zeros((800,848), np.uint8), np.zeros((800,848), np.uint8)]) as render:
+            _preview(frame, runtime, result, 1.0)
+        self.assertEqual(render.call_args.kwargs["states"], {})
+        self.assertEqual(render.call_args.kwargs["roi_sources"], {})
+
+    def test_main_closes_capture_when_runtime_initialization_fails(self):
+        import tempfile
+        from pathlib import Path
+        import run_yolo_obb_umetrack_realtime as realtime
+        class Capture:
+            def __init__(self, **kwargs): self.closed = False; self.calibration = object()
+            def close(self): self.closed = True
+        with tempfile.TemporaryDirectory() as directory:
+            calibration_path = Path(directory) / "cal.json"; model_path = Path(directory) / "best.pt"
+            calibration_path.write_text("{}", encoding="utf-8"); model_path.write_bytes(b"model")
+            capture = Capture()
+            with patch.object(realtime, "load_stereo_calibration", return_value=object()), patch.object(realtime, "RealSenseStereoCapture", return_value=capture), patch.object(realtime, "_validate_calibration"), patch.object(realtime, "_make_runtime", side_effect=RuntimeError("init")):
+                with self.assertRaisesRegex(RuntimeError, "init"):
+                    realtime.main(["--calibration", str(calibration_path), "--yolo-model", str(model_path)])
+            self.assertTrue(capture.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
