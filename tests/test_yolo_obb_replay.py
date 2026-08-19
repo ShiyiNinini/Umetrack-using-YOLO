@@ -330,6 +330,18 @@ class ReplayMatrixTests(unittest.TestCase):
         process_frame(rt, 0, self.frame()); process_frame(rt, 1, self.frame())
         self.assertEqual(rt.tracker.reset_calls, [[1]])
 
+    def test_successful_lost_hand_marks_absent_and_resets_once(self):
+        outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.calibration = object()
+        marked_absent = []
+        rt.coordinator.mark_absent = lambda hand: marked_absent.append(int(hand))
+        rt.tracker.reset_calls = []
+        process_frame(rt, 0, self.frame())
+        process_frame(rt, 1, self.frame())
+        self.assertEqual(marked_absent, [1])
+        self.assertEqual(rt.tracker.reset_calls, [[1]])
+
     def test_invalid_seed_and_tracking_payloads_rejected(self):
         with self.assertRaises(ValueError): _validate_seed_payload(type("S", (), {"crop_cameras": {0: object()}})())
         with self.assertRaises(ValueError): _validate_tracking(type("R", (), {"hand_poses": {0: type("P", (), {"landmarks": np.full((21,3), np.nan)})()}})())
@@ -679,6 +691,64 @@ class ReplayMatrixTests(unittest.TestCase):
             process_frame(rt, 0, self.frame())
         after = (dict(rt.coordinator.states), list(rt.coordinator.observes),
                  set(rt.displayable_hands), dict(rt.previous_poses), list(rt.tracker.reset_calls))
+        self.assertEqual(after, before)
+
+    def test_lost_hand_then_malformed_current_association_is_fully_atomic(self):
+        """Structural detector errors must not commit the preceding loss."""
+        import run_yolo_obb_umetrack_replay as replay
+
+        rt = self.runtime([{1: self.pose()}], {})
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.coordinator.anomaly_streaks = {0: 4, 1: 2}
+        rt.coordinator.latest_reasons = {0: "old-loss", 1: "ok"}
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        rt.displayable_hands = {0, 1}
+        rt.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt.projection_observations = {99: "projection-sentinel"}
+        rt.tracker.reset_calls = []
+        before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
+                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
+                  dict(rt.previous_poses), dict(rt.projection_observations),
+                  list(rt.tracker.reset_calls))
+        malformed = {0: type("D", (), {"corners": np.zeros((4, 2))})()}
+        with patch.object(replay, "_associate_current_obbs", return_value={1: malformed}), \
+                self.assertRaises(ValueError):
+            process_frame(rt, 0, self.frame())
+        after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
+                 dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
+                 dict(rt.previous_poses), dict(rt.projection_observations),
+                 list(rt.tracker.reset_calls))
+        self.assertEqual(after, before)
+
+    def test_incoherent_watchdog_tuple_is_fully_atomic(self):
+        """Malformed watchdog output must not leave coordinator/display residue."""
+        import run_yolo_obb_umetrack_replay as replay
+
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], {})
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.coordinator.anomaly_streaks = {0: 3, 1: 1}
+        rt.coordinator.latest_reasons = {0: "ok", 1: "old"}
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        rt.displayable_hands = {0, 1}
+        rt.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt.projection_observations = {98: "projection-sentinel"}
+        rt.tracker.reset_calls = []
+        detection = type("D", (), {"corners": np.zeros((4, 2))})()
+        associations = {0: {0: detection, 1: detection}, 1: {0: detection, 1: detection}}
+        before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
+                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
+                  dict(rt.previous_poses), dict(rt.projection_observations),
+                  list(rt.tracker.reset_calls))
+        rt.watchdog_fn = lambda _d, _o, _f: (False, "ok")
+        with patch.object(replay, "_associate_current_obbs", return_value=associations), \
+                self.assertRaises(ValueError):
+            process_frame(rt, 0, self.frame())
+        after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
+                 dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
+                 dict(rt.previous_poses), dict(rt.projection_observations),
+                 list(rt.tracker.reset_calls))
         self.assertEqual(after, before)
 
     def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
