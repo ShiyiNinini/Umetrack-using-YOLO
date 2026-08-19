@@ -161,7 +161,7 @@ class YoloObbPipelineTests(unittest.TestCase):
         c.mark_recovering(0)
         self.assertEqual(c.streaks[0], 0)
         c.mark_tracked(1); c.mark_recovering(0)
-        self.assertTrue(c.should_detect(1, (1,)))
+        self.assertFalse(c.should_detect(1, (1,)))
 
     def test_watchdog_rejects_boolean_per_view_metrics(self):
         with self.assertRaises(ValueError):
@@ -203,9 +203,22 @@ class YoloObbPipelineTests(unittest.TestCase):
         self.assertEqual([c.observe(0, False, "lost"), c.observe(0, False, "lost"), c.observe(0, False, "lost")], [set(), set(), {0}])
         self.assertEqual(c.get_state(0), HandLifecycle.RECOVERING)
         self.assertEqual(c.get_state(1), HandLifecycle.TRACKING)
-        self.assertTrue(c.should_detect(1, (1,)))
+        self.assertFalse(c.should_detect(1, (1,)))
         c.observe(0, True, "ok")
         self.assertEqual(c.get_state(0), HandLifecycle.TRACKING)
+
+    def test_recovery_sibling_does_not_override_one_displayable_hand_cadence(self):
+        c = YoloTrackingCoordinator()
+        c.mark_tracked(0)
+        c.mark_recovering(1)
+        self.assertEqual([i for i in range(31) if c.should_detect(i, (0,))], [0, 10, 20, 30])
+
+    def test_two_displayable_hands_with_recovery_use_search_cadence(self):
+        c = YoloTrackingCoordinator()
+        c.mark_tracked(0)
+        c.mark_tracked(1)
+        c.mark_recovering(1)
+        self.assertEqual([i for i in range(31) if c.should_detect(i, (0, 1))], [0, 10, 20, 30])
 
     def test_watchdog_pure_metrics_and_boundaries(self):
         points = np.array([[1., 2.], [5., 2.], [5., 6.], [1., 6.]])

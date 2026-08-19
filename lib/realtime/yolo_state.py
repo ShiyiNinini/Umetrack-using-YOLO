@@ -264,8 +264,13 @@ class YoloTrackingCoordinator:
         if any(not _view_key_valid(v) for v in values): raise ValueError("tracked_hands must contain exact IDs 0 and 1")
         hands = {int(v) for v in values}
         if not hands: return True
-        if any(state is HandLifecycle.RECOVERING for state in self.states.values()): return True
-        return frame_index % (self.search_interval if len(hands) == 1 else self.verify_interval) == 0
+        if len(hands) == 1:
+            interval = self.search_interval
+        elif any(self.states[hand] is HandLifecycle.RECOVERING for hand in hands):
+            interval = self.search_interval
+        else:
+            interval = self.verify_interval
+        return frame_index % interval == 0
 
     def mark_tracked(self, hand_index: int) -> None:
         h = self._hand(hand_index); self.states[h] = HandLifecycle.TRACKING; self.anomaly_streaks[h] = 0
