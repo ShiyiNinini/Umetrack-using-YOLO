@@ -663,6 +663,24 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertNotIn(0, rt.previous_poses)
         self.assertEqual(rt.tracker.reset_calls, [[0]])
 
+    def test_malformed_second_seed_is_atomic_before_first_seed_mutation(self):
+        import run_yolo_obb_umetrack_replay as replay
+        seeds = {h: type("S", (), {"crop_cameras": {0: object(), 1: object()},
+                                    "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+                 for h in (0, 1)}
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], seeds)
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "absent", 1: "absent"}
+        before = (dict(rt.coordinator.states), list(rt.coordinator.observes),
+                  set(rt.displayable_hands), dict(rt.previous_poses), list(rt.tracker.reset_calls))
+        with patch.object(replay, "_associate_current_obbs",
+                          return_value={0: seeds[0].detections, 1: {0: seeds[1].detections[0]}}), \
+                          self.assertRaises(ValueError):
+            process_frame(rt, 0, self.frame())
+        after = (dict(rt.coordinator.states), list(rt.coordinator.observes),
+                 set(rt.displayable_hands), dict(rt.previous_poses), list(rt.tracker.reset_calls))
+        self.assertEqual(after, before)
+
     def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
         rt = self.runtime([{0: self.pose()}, {}], {0: seed})
