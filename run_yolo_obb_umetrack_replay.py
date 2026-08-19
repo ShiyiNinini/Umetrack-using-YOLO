@@ -303,10 +303,14 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 seed_decisions[int(hand)] = {"valid": True, "reason": "ok"}
         seeds = {hand: value for hand, value in seed_candidates.items() if hand not in rejected_seeds}
         for hand in seeds:
+            if hasattr(runtime.coordinator, "observe"):
+                runtime.coordinator.observe(int(hand), True, "ok")
             runtime.coordinator.accept_seed(hand)
             runtime.displayable_hands.add(int(hand))
         if rejected_seeds:
             for hand in rejected_seeds:
+                if hasattr(runtime.coordinator, "observe"):
+                    runtime.coordinator.observe(int(hand), False, str(seed_decisions[int(hand)]["reason"]))
                 poses.pop(hand, None)
                 runtime.displayable_hands.discard(int(hand))
                 runtime.projection_observations.pop(hand, None)
@@ -350,7 +354,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 # coordinator reports that this hand has entered recovery.
                 runtime.displayable_hands.discard(int(hand))
             newly_recovering = set()
-            if hasattr(runtime.coordinator, "observe"):
+            if hasattr(runtime.coordinator, "observe") and int(hand) not in seed_decisions:
                 newly_recovering = runtime.coordinator.observe(
                     int(hand), valid, "ok" if valid else reason
                 ) or set()
