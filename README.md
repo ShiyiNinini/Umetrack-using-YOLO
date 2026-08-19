@@ -232,8 +232,17 @@ sandbox reports zero devices or cannot create a Metal graphics service.
 
 The isolated `run_yolo_obb_umetrack_realtime.py` entrypoint uses native 848x800
 T265 fisheye frames, a required stereo calibration JSON, and the project OBB
-model. It performs YOLO-only discovery/recovery and keeps UmeTrack temporal
-poses between detector frames:
+model. It performs YOLO-only discovery/recovery (MediaPipe is not used) and
+keeps UmeTrack temporal poses between detector frames. Hand index `0` (`L/0`)
+is always rendered in green; hand index `1` (`R/1`) is always rendered in
+pink/magenta. The preview draws OBBs only for an accepted stereo association
+(the same hand matched in both views). A pose that is temporarily unmatched is
+kept only as an internal anomaly-grace candidate and is not displayed.
+
+Detection cadence is state-dependent: when only one hand is tracked, or a hand
+is recovering, discovery/recovery uses `--search-interval` (default `10`);
+when both hands are stable, verification uses `--verify-interval` (default
+`30`). Both options can be overridden on the command line.
 
 The JSON must describe two `KANNALA_BRANDT4` cameras at native `848x800`.
 Startup compares every intrinsic/distortion/extrinsic value against the active
@@ -241,14 +250,15 @@ T265 factory calibration and refuses mismatched or generic pinhole calibration.
 
 ```bash
 conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
-  --calibration /Users/nishiyi/Documents/FYP/t265_calibration.json \
+  --calibration /Users/nishiyi/Documents/FYP/T265-dataset/t265_calibration.json \
   --yolo-model /Users/nishiyi/Documents/FYP/best.pt \
-  --preview --json-output --max-frames 120
+  --preview --json-output --max-frames 300
 ```
 
 Preview controls are `S` (save a frame), `R` (reset hand tracking), and
 `Q`/`Esc` (quit). Without `--preview`, JSON records are printed only when
-`--json-output` is supplied. This command does not invoke the MediaPipe path.
+`--json-output` is supplied. The command above is bounded to 300 frames and
+uses the current CLI options and absolute calibration/model paths.
 
 
 
