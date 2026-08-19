@@ -237,8 +237,9 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             if hand in allowed:
                 _validate_seed_payload(value)
                 seeds[hand] = value
-        for hand in seeds:
-            runtime.coordinator.accept_seed(hand)
+        # Seed acceptance is deferred until the first stereo projection passes
+        # the watchdog below; a detector crop can be structurally valid but
+        # still geometrically inconsistent with the UmeTrack output.
     try:
         result = track_frame_with_seed_crops(
             runtime.tracker, input_frame, runtime.hand_model, previous, seeds,
@@ -267,12 +268,15 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         consistency = observation.get("depth_consistency")
         if not np.isfinite(consistency) or consistency > runtime.max_depth_consistency_mm:
             raise ValueError(f"hand {hand} depth consistency exceeds threshold")
-    if seeds:
-        missing = set(seeds) - set(runtime.projection_observations)
+    seed_candidates = dict(seeds)
+    seed_decisions: dict[int, dict[str, Any]] = {}
+    rejected_seeds: set[int] = set()
+    if seed_candidates:
+        missing = set(seed_candidates) - set(runtime.projection_observations)
         if missing:
             raise ValueError(f"seeded hands missing projection observations: {sorted(missing)}")
         sizes = {0: (stereo_frame.left.shape[1], stereo_frame.left.shape[0]), 1: (stereo_frame.right.shape[1], stereo_frame.right.shape[0])}
-        for hand in seeds:
+        for hand in seed_candidates:
             observation = runtime.projection_observations[hand]
             if set(observation.get("obbs", {})) != {0, 1}:
                 raise ValueError(f"seeded hand {hand} missing stereo OBB observations")
@@ -280,8 +284,22 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 raise ValueError(f"seeded hand {hand} missing stereo OBB association")
             measurement = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
             if not measurement.valid:
-                raise ValueError(f"seeded hand {hand} failed OBB verification: {measurement.reason}")
-    decisions: dict[int, dict[str, Any]] = {}
+                rejected_seeds.add(int(hand))
+                seed_decisions[int(hand)] = {"valid": False, "reason": str(measurement.reason)}
+            else:
+                seed_decisions[int(hand)] = {"valid": True, "reason": "ok"}
+        seeds = {hand: value for hand, value in seed_candidates.items() if hand not in rejected_seeds}
+        for hand in seeds:
+            runtime.coordinator.accept_seed(hand)
+        if rejected_seeds:
+            for hand in rejected_seeds:
+                poses.pop(hand, None)
+                runtime.projection_observations.pop(hand, None)
+                if hasattr(runtime.tracker, "reset_history"):
+                    runtime.tracker.reset_history([int(hand)])
+                if hasattr(runtime.coordinator, "mark_recovering"):
+                    runtime.coordinator.mark_recovering(int(hand))
+    decisions: dict[int, dict[str, Any]] = dict(seed_decisions)
     for hand in poses:
         # Watchdog observations are meaningful only on detector verification
         # frames; tracking-only frames must not advance anomaly streaks.

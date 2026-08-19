@@ -131,6 +131,7 @@ class ReplayRuntimeTests(unittest.TestCase):
         def seedable_hands(self): return {0, 1}
         def accept_seed(self, hand): self.states[hand] = "tracking"
         def mark_tracked(self, hand): self.states[hand] = "tracking"
+        def mark_recovering(self, hand): self.states[hand] = "recovering"
 
     class Tracker:
         def __init__(self): self.gen_calls = 0; self.track_calls = 0; self.reset_calls = []
@@ -279,6 +280,7 @@ class ReplayMatrixTests(unittest.TestCase):
         def get_state(self, h): return self.states[h]
         def accept_seed(self, h): self.states[h] = "tracking"
         def mark_tracked(self, h): self.states[h] = "tracking"
+        def mark_recovering(self, h): self.states[h] = "recovering"
         def observe(self, h, valid, reason): self.observes.append((h, valid, reason))
 
     def frame(self):
@@ -501,6 +503,35 @@ class ReplayMatrixTests(unittest.TestCase):
             process_frame(rt, index, self.frame())
         self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
         self.assertEqual(rt.coordinator.anomaly_streaks[0], 3)
+
+    def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}, {}], {0: seed})
+        rt.coordinator.states[0] = "absent"
+        rt.coordinator.should_detect = lambda i, tracked: True
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={0: {0: seed.detections[0], 1: seed.detections[1]}}), patch("run_yolo_obb_umetrack_replay.evaluate_watchdog", return_value=type("M", (), {"valid": False, "reason": "iou_below_threshold"})()):
+            result = process_frame(rt, 0, self.frame())
+        self.assertNotIn(0, result.tracked_hands)
+        self.assertNotIn(0, result.seeds)
+        self.assertNotIn(0, rt.previous_poses)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+        self.assertEqual(rt.coordinator.states[0], "recovering")
+        self.assertEqual(result.diagnostics["hands"]["0"]["decision"], {"valid": False, "reason": "iou_below_threshold"})
+        self.assertTrue(rt.coordinator.should_detect(1, []))
+
+    def test_invalid_seed_quality_keeps_valid_seed_and_recovers_only_bad_hand(self):
+        seeds = {0: type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})(), 1: type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.ones((4, 2)), 1: np.ones((4, 2))}})()}
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], seeds)
+        rt.coordinator.states = {0: "absent", 1: "absent"}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={0: seeds[0].detections, 1: seeds[1].detections}), patch("run_yolo_obb_umetrack_replay.evaluate_watchdog", side_effect=[type("M", (), {"valid": False, "reason": "iou_below_threshold"})(), type("M", (), {"valid": True, "reason": "ok"})()]):
+            result = process_frame(rt, 0, self.frame())
+        self.assertNotIn(0, result.tracked_hands)
+        self.assertIn(1, result.tracked_hands)
+        self.assertNotIn(0, result.seeds)
+        self.assertIn(1, result.seeds)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+        self.assertEqual(rt.coordinator.states[0], "recovering")
+        self.assertEqual(rt.coordinator.states[1], "tracking")
 
     def test_bootstrap_failures_are_exposed_as_json_native_diagnostics(self):
         import json
