@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from lib.realtime.capture import StereoVideoCapture
-from run_yolo_obb_umetrack_replay import ReplayRuntime, FrameResult, build_parser, process_frame, _validate_seed_payload, _validate_tracking
+from run_yolo_obb_umetrack_replay import ReplayRuntime, FrameResult, build_parser, process_frame, _build_projection_observations, _validate_seed_payload, _validate_tracking
 
 
 class FakeVideoCapture:
@@ -337,6 +337,17 @@ class ReplayMatrixTests(unittest.TestCase):
         process_frame(rt, 0, self.frame()); second = process_frame(rt, 1, self.frame())
         self.assertEqual(len(calls), 1)
         self.assertEqual(set(second.diagnostics["hands"]), {"0", "1"})
+
+    def test_projection_observations_do_not_treat_other_hand_as_view_obb(self):
+        rt = self.runtime([], {})
+        corners = np.array([[10, 10], [20, 10], [20, 20], [10, 20]], float)
+        detection = type("D", (), {"corners": corners})()
+
+        observations = _build_projection_observations(
+            rt, {0: self.pose()}, {1: {0: detection, 1: detection}}, self.frame()
+        )
+
+        self.assertEqual(observations[0]["obbs"], {})
 
     def test_main_writes_one_video_and_json_record_per_input_and_releases(self):
         import run_yolo_obb_umetrack_replay as replay

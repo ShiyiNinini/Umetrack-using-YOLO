@@ -184,7 +184,10 @@ def _build_projection_observations(runtime: ReplayRuntime, poses: Mapping[int, A
             depths[view] = float(np.median(eye[:, 2]))
         obbs: dict[int, Any] = {}
         if isinstance(detections, Mapping):
-            per_hand = detections.get(hand, detections)
+            # ``detections`` is keyed by hand first, then by camera view.  If
+            # this hand was not associated in the current YOLO frame, do not
+            # reinterpret another hand's outer key (0/1) as a view index.
+            per_hand = detections.get(hand, {})
             per_hand = getattr(per_hand, "detections", per_hand)
             if isinstance(per_hand, Mapping):
                 for view, det in per_hand.items():
