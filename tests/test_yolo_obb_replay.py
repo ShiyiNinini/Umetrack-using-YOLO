@@ -583,23 +583,24 @@ class ReplayMatrixTests(unittest.TestCase):
 
     def test_valid_reverification_restores_display_and_scopes_associations(self):
         import run_yolo_obb_umetrack_replay as replay
-        outputs = [{0: self.pose(), 1: self.pose()}] * 3
+        outputs = [{0: self.pose()}] * 3
         rt = self.runtime(outputs, {})
         rt.calibration = self.Cal()
         rt.coordinator.should_detect = lambda i, tracked: True
         corners = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
-        associations = {0: {0: corners, 1: corners}, 1: {0: corners, 1: corners}}
-        decisions = iter([(True, "ok"), (True, "ok"), (False, "iou_below_threshold"),
-                          (True, "ok"), (True, "ok"), (True, "ok")])
+        associations = {0: {0: corners, 1: corners}}
+        decisions = iter([(True, "ok"), (False, "iou_below_threshold"), (True, "ok")])
         rt.watchdog_fn = lambda _d, _o, _f: next(decisions)
         with patch.object(replay, "_associate_current_obbs", return_value=associations):
             first = process_frame(rt, 0, self.frame())
             invalid = process_frame(rt, 1, self.frame())
             restored = process_frame(rt, 2, self.frame())
-        self.assertEqual(set(first.associated_obbs), {0, 1})
+        self.assertEqual(set(first.associated_obbs), {0})
         self.assertNotIn(0, invalid.tracked_hands)
-        self.assertIn(1, invalid.tracked_hands)
+        self.assertEqual(invalid.associated_obbs, {})
         self.assertIn(0, restored.tracked_hands)
+        self.assertEqual(set(restored.associated_obbs), {0})
+        self.assertEqual(set(restored.associated_obbs[0]), {0, 1})
 
     def test_real_coordinator_purges_only_failed_hand_once(self):
         from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
@@ -643,6 +644,24 @@ class ReplayMatrixTests(unittest.TestCase):
                    return_value=type("M", (), {"valid": True, "reason": "ok"})()):
             process_frame(rt, 0, self.frame())
         self.assertEqual(observed, [(0, True, "ok")])
+
+    def test_invalid_seed_quality_observes_once_then_recovers_immediately(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()},
+                               "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "absent", 1: "absent"}
+        observed = []
+        rt.coordinator.observe = lambda h, valid, reason: observed.append((h, valid, reason)) or set()
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs",
+                   return_value={0: seed.detections}), \
+             patch("run_yolo_obb_umetrack_replay.evaluate_watchdog",
+                   return_value=type("M", (), {"valid": False, "reason": "iou_below_threshold"})()):
+            result = process_frame(rt, 0, self.frame())
+        self.assertEqual(observed, [(0, False, "iou_below_threshold")])
+        self.assertNotIn(0, result.tracked_hands)
+        self.assertNotIn(0, rt.previous_poses)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
 
     def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
