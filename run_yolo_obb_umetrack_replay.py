@@ -268,8 +268,6 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     # A tracker disappearance is a hard loss.  An anomalous pose, by contrast,
     # remains internal during the coordinator's short recovery grace period.
     lost = set(previous) - set(poses)
-    for hand in lost:
-        pass
     current_obbs = _associate_current_obbs(runtime, detections, previous) if run_yolo else {}
     used_association = bool(current_obbs)
     projection_observations = _build_projection_observations(runtime, poses, current_obbs, stereo_frame)
@@ -347,7 +345,6 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 # own accepted stereo pair, regardless of a custom watchdog.
                 missing_association = not isinstance(association, Mapping) or set(association) != {0, 1}
                 if runtime.watchdog_fn is not None:
-                    observation = projection_observations.get(int(hand))
                     valid, reason = watchdog_cache[int(hand)]
                     if missing_association:
                         valid, reason = False, "missing_projection_observations"
