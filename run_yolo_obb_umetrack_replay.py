@@ -386,6 +386,13 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         runtime.projection_observations.pop(hand, None)
         if hasattr(runtime.tracker, "reset_history"):
             runtime.tracker.reset_history([hand])
+    if lost:
+        if hasattr(runtime.tracker, "reset_history"):
+            runtime.tracker.reset_history(sorted(lost))
+        for hand in lost:
+            runtime.displayable_hands.discard(int(hand))
+            if hasattr(runtime.coordinator, "mark_absent"):
+                runtime.coordinator.mark_absent(int(hand))
     runtime.projection_observations = projection_observations
     runtime.previous_poses = poses
     display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
