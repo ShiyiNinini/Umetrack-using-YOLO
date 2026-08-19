@@ -450,6 +450,20 @@ def assign_hand_identities(
             for assigned_ids in permutations((0, 1), size):
                 feasible = True
                 for pair, hand_index in zip(subset, assigned_ids):
+                    left_hint = pair.left.hand_hint
+                    right_hint = pair.right.hand_hint
+                    hints_match = left_hint == right_hint
+                    if hand_index not in previous:
+                        # A previously unseen identity needs stereo agreement;
+                        # a single-view/class hint must never initialise it.
+                        if not hints_match or left_hint != hand_index:
+                            feasible = False
+                            break
+                    elif hints_match and left_hint == (1 - hand_index):
+                        # Consistent evidence for the other hand cannot steal
+                        # an established identity, even when spatially nearby.
+                        feasible = False
+                        break
                     if hand_index in previous:
                         distance = float(
                             np.linalg.norm(

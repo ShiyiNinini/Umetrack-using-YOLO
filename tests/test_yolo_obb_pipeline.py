@@ -974,6 +974,46 @@ class YoloStereoBootstrapTests(unittest.TestCase):
 
         self.assertEqual(set(seeds), {1})
 
+    def test_new_identity_requires_matching_stereo_hand_hints(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        # A geometrically valid pair with contradictory class-derived hints is
+        # not sufficient evidence to initialise either hand identity.
+        detections = [
+            [self.detection(cameras[0], [0.0, 0.0, 450.0], 0, hand_hint=0)],
+            [self.detection(cameras[1], [0.0, 0.0, 450.0], 1, hand_hint=1)],
+        ]
+
+        self.assertEqual(YoloStereoBootstrap().seed(frame, detections, {}), {})
+
+    def test_opposite_consistent_hints_cannot_steal_established_identity(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        detections = self.stereo_detections(
+            cameras, [[1.0, 0.0, 450.0]], [1]
+        )
+        previous = {0: self.pose_at([0.0, 0.0, 450.0])}
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, previous)
+
+        self.assertEqual(set(seeds), {1})
+
+    def test_inconsistent_hints_can_retain_established_identity_but_not_create_new(self):
+        from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
+
+        cameras, frame = self.make_stereo()
+        detections = [
+            [self.detection(cameras[0], [1.0, 0.0, 450.0], 0, hand_hint=0)],
+            [self.detection(cameras[1], [1.0, 0.0, 450.0], 1, hand_hint=1)],
+        ]
+        previous = {0: self.pose_at([0.0, 0.0, 450.0])}
+
+        seeds = YoloStereoBootstrap().seed(frame, detections, previous)
+
+        self.assertEqual(set(seeds), {0})
+
     def test_two_hands_seed_with_unique_indices(self):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 
@@ -991,7 +1031,16 @@ class YoloStereoBootstrapTests(unittest.TestCase):
 
         cameras, frame = self.make_stereo()
         worlds = [[75.0, 0.0, 450.0], [-75.0, 0.0, 450.0]]
-        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        detections = [
+            [
+                self.detection(cameras[0], worlds[0], 0, hand_hint=1),
+                self.detection(cameras[0], worlds[1], 0, hand_hint=0),
+            ],
+            [
+                self.detection(cameras[1], worlds[0], 1, hand_hint=0),
+                self.detection(cameras[1], worlds[1], 1, hand_hint=1),
+            ],
+        ]
         detections[1].reverse()
         previous = {
             0: self.pose_at([78.0, 0.0, 450.0]),
@@ -1015,17 +1064,26 @@ class YoloStereoBootstrapTests(unittest.TestCase):
 
         seeds = YoloStereoBootstrap().seed(frame, detections, previous)
 
-        self.assertGreater(seeds[0].detections[0].center[0], 320.0)
-        self.assertLess(seeds[1].detections[0].center[0], 320.0)
+        self.assertEqual(set(seeds), {1})
+        self.assertGreater(seeds[1].detections[0].center[0], 320.0)
 
     def test_closest_pair_owns_existing_id_and_nearby_unclaimed_pair_fills_missing_id(self):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 
         cameras, frame = self.make_stereo()
         worlds = [[10.0, 0.0, 450.0], [100.0, 0.0, 450.0]]
-        # Both class votes oppose the required temporal ownership: the closest
-        # candidate votes hand 1 and the farther candidate votes hand 0.
-        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        # The near pair has contradictory hints, so temporal continuity retains
+        # established hand 0; the far pair has matching hints for new hand 1.
+        detections = [
+            [
+                self.detection(cameras[0], worlds[0], 0, hand_hint=1),
+                self.detection(cameras[0], worlds[1], 0, hand_hint=1),
+            ],
+            [
+                self.detection(cameras[1], worlds[0], 1, hand_hint=0),
+                self.detection(cameras[1], worlds[1], 1, hand_hint=1),
+            ],
+        ]
         previous = {0: self.pose_at([0.0, 0.0, 450.0])}
 
         seeds = YoloStereoBootstrap().seed(frame, detections, previous)
@@ -1033,8 +1091,6 @@ class YoloStereoBootstrapTests(unittest.TestCase):
         self.assertEqual(set(seeds), {0, 1})
         self.assertAlmostEqual(seeds[0].detections[0].center[0], 320.0 + 320.0 * 10.0 / 450.0)
         self.assertAlmostEqual(seeds[1].detections[0].center[0], 320.0 + 320.0 * 100.0 / 450.0)
-        self.assertEqual(seeds[0].detections[0].hand_hint, 1)
-        self.assertEqual(seeds[1].detections[0].hand_hint, 0)
 
     def test_equidistant_temporal_tie_uses_soft_class_cost_independent_of_input_order(self):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
@@ -1212,7 +1268,7 @@ class YoloStereoBootstrapTests(unittest.TestCase):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 
         cameras, frame = self.make_stereo()
-        detections = self.stereo_detections(cameras, [[-120.0, 0.0, 450.0]], [0])
+        detections = self.stereo_detections(cameras, [[-120.0, 0.0, 450.0]], [1])
         previous = {0: self.pose_at([120.0, 0.0, 450.0])}
 
         seeds = YoloStereoBootstrap().seed(frame, detections, previous)
