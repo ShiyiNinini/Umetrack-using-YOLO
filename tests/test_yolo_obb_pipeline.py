@@ -84,6 +84,33 @@ class YoloObbPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError): render_yolo_detections(views, {2: []}, detection_frame=True)
         with self.assertRaises(ValueError): render_yolo_detections(views, [[{"corners": [[1, 1]], "confidence": 0.9}], []], detection_frame=True)
 
+    def test_associated_overlay_uses_owner_style_not_raw_hint(self):
+        views = [np.zeros((40, 40, 3), dtype=np.uint8) for _ in range(2)]
+        d0 = ObbDetection(0, 0, 0, 0.9, np.array([[5, 5], [15, 5], [15, 15], [5, 15]], dtype=float))
+        d1 = ObbDetection(1, 0, 0, 0.9, np.array([[5, 5], [15, 5], [15, 15], [5, 15]], dtype=float))
+        rendered = render_yolo_detections(views, [[d0], [d1]], detection_frame=True,
+                                          associations={1: {0: d0, 1: d1}})
+        self.assertGreater(int(rendered[0][:, :, 0].sum()), 0)
+        self.assertGreater(int(rendered[0][:, :, 2].sum()), 0)
+        self.assertEqual(int(rendered[0][:, :, 1].sum()), 0)
+
+    def test_empty_associations_suppresses_raw_overlay(self):
+        views = [np.zeros((40, 40, 3), dtype=np.uint8) for _ in range(2)]
+        d = ObbDetection(0, 0, 0, 0.9, np.array([[5, 5], [15, 5], [15, 15], [5, 15]], dtype=float))
+        rendered = render_yolo_detections(views, [[d], []], detection_frame=True, associations={})
+        self.assertEqual(int(sum(v.sum() for v in rendered)), 0)
+
+    def test_associations_strict_contract_and_inputs_immutable(self):
+        views = [np.zeros((40, 40, 3), dtype=np.uint8) for _ in range(2)]
+        d0 = ObbDetection(0, 0, 0, 0.9, np.array([[5, 5], [15, 5], [15, 15], [5, 15]], dtype=float))
+        d1 = ObbDetection(1, 0, 0, 0.9, np.array([[5, 5], [15, 5], [15, 15], [5, 15]], dtype=float))
+        associations = {0: {0: d0, 1: d1}}
+        before = (dict(associations), d0.corners.copy(), views[0].copy())
+        for bad in ({True: {0: d0, 1: d1}}, {0: {0: d0}}, {0: {0: object(), 1: d1}}, {0: {0: d1, 1: d1}}):
+            with self.assertRaises(ValueError): render_yolo_detections(views, [[], []], detection_frame=True, associations=bad)
+        with self.assertRaises(ValueError): render_yolo_detections(views, [[], []], detection_frame=True, associations={0.0: {0: d0, 1: d1}})
+        self.assertEqual(associations, before[0]); np.testing.assert_array_equal(d0.corners, before[1]); np.testing.assert_array_equal(views[0], before[2])
+
     def test_draw_obb_rotated_polygon_is_immutable_and_validates_inputs(self):
         image = np.zeros((100, 100), dtype=np.uint8)
         corners = np.array([[10, 30], [40, 10], [70, 40], [40, 60]], dtype=float)

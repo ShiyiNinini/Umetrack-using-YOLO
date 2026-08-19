@@ -117,14 +117,18 @@ def _preview(frame, runtime, result, fps):
         if value is not None:
             landmarks[int(hand)] = value
     counts = {h: 1 for h in landmarks}
-    states = {int(hand): str(runtime.coordinator.get_state(int(hand)).value if hasattr(runtime.coordinator.get_state(int(hand)), "value") else runtime.coordinator.get_state(int(hand))) for hand in (0, 1) if hand in result.tracked_hands or hand in result.seeds}
-    roi_sources = {int(hand): ("yolo" if hand in result.seeds else "previous_pose") for hand in states}
+    # FrameResult exposes only displayable poses/seeds; include accepted seeds
+    # in labels while never deriving landmark overlays from them.
+    public_hands = set(int(hand) for hand in result.tracked_hands) | set(int(hand) for hand in result.seeds)
+    states = {hand: str(runtime.coordinator.get_state(hand).value if hasattr(runtime.coordinator.get_state(hand), "value") else runtime.coordinator.get_state(hand)) for hand in public_hands}
+    roi_sources = {hand: ("yolo" if hand in result.seeds else "previous_pose") for hand in public_hands}
     image = make_preview_image(frame, input_frame, counts, landmark_sets=landmarks,
                                tracking_mode="yolo-obb", fps=fps)
     # Overlay detector polygons onto the already annotated SBS image.
     views = render_yolo_detections([frame.left, frame.right], result.detections,
                                    detection_frame=result.detection_ran,
-                                   states=states, roi_sources=roi_sources)
+                                   states=states, roi_sources=roi_sources,
+                                   associations=getattr(result, "associated_obbs", {}))
     for offset, view in ((0, views[0]), (frame.left.shape[1], views[1])):
         if view.ndim == 2:
             view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
@@ -158,6 +162,9 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
                     cv2.imwrite("yolo_umetrack_realtime.png", image)
                 if key == ord("r"):
                     runtime.previous_poses.clear()
+                    runtime.displayable_hands.clear()
+                    if hasattr(runtime, "projection_observations"):
+                        runtime.projection_observations.clear()
                     if hasattr(runtime.tracker, "reset_history"):
                         runtime.tracker.reset_history([0, 1])
                     for hand in (0, 1):

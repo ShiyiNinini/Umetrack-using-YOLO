@@ -9,6 +9,7 @@ import numpy as np
 
 from lib.common.camera import CameraModel
 from lib.tracker.tracking_result import SingleHandPose
+from lib.realtime.yolo_obb import ObbDetection
 
 
 HAND_CONNECTIONS = (
@@ -64,12 +65,36 @@ def draw_obb(image: np.ndarray, corners: np.ndarray, color, label: str) -> np.nd
 
 
 def render_yolo_detections(rendered_views, detections_by_view, *, detection_frame=False,
-                           states=None, roi_sources=None):
+                           states=None, roi_sources=None, associations=None):
     """Overlay OBB detections on already-rendered stereo views on detector frames only."""
     views = [v.copy() for v in rendered_views]
     if not detection_frame:
         return views
     states, roi_sources = states or {}, roi_sources or {}
+    if associations is not None:
+        if not isinstance(associations, Mapping):
+            raise ValueError("associations must be a mapping")
+        for hand, per_view in associations.items():
+            if isinstance(hand, (bool, np.bool_)) or not isinstance(hand, (int, np.integer)) or int(hand) not in (0, 1):
+                raise ValueError("association hand index must be 0 or 1")
+            if not isinstance(per_view, Mapping) or set(per_view) != {0, 1}:
+                raise ValueError("each hand association must contain views 0 and 1")
+            for view_idx, detection in per_view.items():
+                if isinstance(view_idx, (bool, np.bool_)) or not isinstance(view_idx, (int, np.integer)) or int(view_idx) not in (0, 1):
+                    raise ValueError("association view index must be 0 or 1")
+                if not isinstance(detection, ObbDetection) or int(detection.view_index) != int(view_idx):
+                    raise ValueError("association detection must match its view and be ObbDetection")
+                if int(view_idx) >= len(views):
+                    raise ValueError("association view index out of range")
+                confidence = float(detection.confidence)
+                if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                    raise ValueError("detection confidence must be finite and in [0, 1]")
+                style = HAND_STYLES[int(hand)]
+                state = states.get(int(hand), "")
+                source = roi_sources.get(int(hand), "yolo")
+                label = f"{style.label} OBB {confidence:.2f} {state} ROI:{source}".strip()
+                views[int(view_idx)] = draw_obb(views[int(view_idx)], detection.corners, style.color, label)
+        return views
     if isinstance(detections_by_view, Mapping):
         items = list(detections_by_view.items())
     elif isinstance(detections_by_view, Sequence) and not isinstance(detections_by_view, (str, bytes)):

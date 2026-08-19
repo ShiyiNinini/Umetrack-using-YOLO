@@ -67,6 +67,43 @@ class RealtimeEntrypointTests(unittest.TestCase):
         self.assertEqual(render.call_args.kwargs["states"], {})
         self.assertEqual(render.call_args.kwargs["roi_sources"], {})
 
+    def test_preview_forwards_associations_and_only_public_tracked_landmarks(self):
+        from run_yolo_obb_umetrack_realtime import _preview
+        frame = SimpleNamespace(left=np.zeros((800, 848), np.uint8), right=np.zeros((800, 848), np.uint8))
+        camera = SimpleNamespace(width=848, height=800)
+        runtime = SimpleNamespace(calibration=SimpleNamespace(cameras=[camera, camera], camera_angles=[0.0, 0.0]),
+                                  hand_model=object(), coordinator=SimpleNamespace(get_state=lambda h: "tracking"))
+        pose = SimpleNamespace(landmarks=np.zeros((21, 3)))
+        associated = {0: {0: object(), 1: object()}}
+        result = SimpleNamespace(tracked_hands={0: pose, 1: pose}, seeds={1: object()}, detections=[[], []],
+                                 associated_obbs=associated, detection_ran=True)
+        with patch("run_yolo_obb_umetrack_realtime._input_frame", return_value=object()), \
+             patch("run_yolo_obb_umetrack_realtime._landmarks_for_pose", return_value=np.zeros((21, 3))) as landmarks, \
+             patch("run_yolo_obb_umetrack_realtime.make_preview_image", return_value=np.zeros((800, 1696, 3), np.uint8)), \
+             patch("run_yolo_obb_umetrack_realtime.render_yolo_detections", return_value=[np.zeros((800,848), np.uint8), np.zeros((800,848), np.uint8)]) as render:
+            _preview(frame, runtime, result, 1.0)
+        self.assertEqual(render.call_args.kwargs["associations"], associated)
+        self.assertEqual(render.call_args.kwargs["states"], {0: "tracking", 1: "tracking"})
+        self.assertEqual(landmarks.call_count, 2)
+
+    def test_reset_clears_runtime_display_and_projection_state(self):
+        from run_yolo_obb_umetrack_realtime import run_capture_loop
+        class Capture:
+            def frames(self):
+                yield SimpleNamespace(left=np.zeros((800, 848), np.uint8), right=np.zeros((800, 848), np.uint8))
+            def close(self): pass
+        runtime = SimpleNamespace(previous_poses={0: object()}, displayable_hands={0, 1},
+                                  projection_observations={0: object()}, coordinator=SimpleNamespace(mark_absent=lambda h: None),
+                                  tracker=SimpleNamespace(reset_history=lambda hands: None),
+                                  calibration=SimpleNamespace(cameras=[SimpleNamespace(width=848, height=800)] * 2, camera_angles=[0.0, 0.0]),
+                                  hand_model=object())
+        result = SimpleNamespace(to_jsonable=lambda: {}, detection_ran=False, detections=[], tracked_hands={})
+        with patch("run_yolo_obb_umetrack_realtime.process_frame", return_value=result), patch("run_yolo_obb_umetrack_realtime._preview", return_value=np.zeros((800, 1696, 3), np.uint8)), patch("run_yolo_obb_umetrack_realtime.cv2.imshow"), patch("run_yolo_obb_umetrack_realtime.cv2.waitKey", return_value=ord("r")):
+            run_capture_loop(Capture(), runtime, max_frames=1, preview=True)
+        self.assertEqual(runtime.previous_poses, {})
+        self.assertEqual(runtime.displayable_hands, set())
+        self.assertEqual(runtime.projection_observations, {})
+
     def test_main_closes_capture_when_runtime_initialization_fails(self):
         import tempfile
         from pathlib import Path
