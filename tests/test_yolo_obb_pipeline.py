@@ -1059,13 +1059,16 @@ class YoloStereoBootstrapTests(unittest.TestCase):
 
         cameras, frame = self.make_stereo()
         worlds = [[82.0, 0.0, 450.0], [-90.0, 0.0, 450.0]]
-        detections = self.stereo_detections(cameras, worlds, [1, 0])
+        # Keep the established hand's nearby pair class-compatible, while the
+        # second pair provides stereo-consistent evidence for the new hand 1.
+        detections = self.stereo_detections(cameras, worlds, [0, 1])
         previous = {0: self.pose_at([80.0, 0.0, 450.0])}
 
         seeds = YoloStereoBootstrap().seed(frame, detections, previous)
 
-        self.assertEqual(set(seeds), {1})
-        self.assertGreater(seeds[1].detections[0].center[0], 320.0)
+        self.assertEqual(set(seeds), {0, 1})
+        self.assertGreater(seeds[0].detections[0].center[0], 320.0)
+        self.assertLess(seeds[1].detections[0].center[0], 320.0)
 
     def test_closest_pair_owns_existing_id_and_nearby_unclaimed_pair_fills_missing_id(self):
         from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
