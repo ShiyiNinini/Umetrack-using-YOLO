@@ -323,14 +323,26 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             if int(hand) in seed_decisions:
                 decision = seed_decisions[int(hand)]
                 valid, reason = bool(decision["valid"]), str(decision["reason"])
-            elif runtime.watchdog_fn is not None:
-                observation = runtime.projection_observations.get(int(hand))
-                valid, reason = runtime.watchdog_fn(detections, observation, stereo_frame)
-                valid, reason = bool(valid), str(reason)
-                decisions[int(hand)] = {"valid": valid, "reason": reason}
             else:
-                valid, reason = True, "ok"
-                decisions[int(hand)] = {"valid": True, "reason": "ok"}
+                association = current_obbs.get(int(hand))
+                if association is not None and (not isinstance(association, Mapping) or set(association) != {0, 1}):
+                    raise ValueError(f"hand {hand} stereo association must contain views 0 and 1")
+                # A detector verification is never valid without this hand's
+                # own accepted stereo pair, regardless of a custom watchdog.
+                missing_association = not isinstance(association, Mapping) or set(association) != {0, 1}
+                if runtime.watchdog_fn is not None:
+                    observation = runtime.projection_observations.get(int(hand))
+                    callback_valid, callback_reason = runtime.watchdog_fn(detections, observation, stereo_frame)
+                    valid, reason = bool(callback_valid), str(callback_reason)
+                    if missing_association:
+                        valid, reason = False, "missing_projection_observations"
+                    decisions[int(hand)] = {"valid": valid, "reason": reason}
+                elif missing_association:
+                    valid, reason = False, "missing_projection_observations"
+                    decisions[int(hand)] = {"valid": False, "reason": reason}
+                else:
+                    valid, reason = True, "ok"
+                    decisions[int(hand)] = {"valid": True, "reason": "ok"}
             if valid:
                 runtime.displayable_hands.add(int(hand))
             else:

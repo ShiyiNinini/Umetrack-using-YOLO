@@ -555,6 +555,42 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertNotIn(0, hidden.tracked_hands)
         self.assertIn(0, rt.previous_poses)
 
+    def test_missing_association_hides_even_when_watchdog_says_valid(self):
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.calibration = self.Cal()
+        rt.watchdog_fn = lambda _d, _o, _f: (True, "ok")
+        result = process_frame(rt, 0, self.frame())
+        self.assertNotIn(0, result.tracked_hands)
+        self.assertIsNone(result.diagnostics["hands"]["0"]["landmarks"])
+        self.assertIn(0, rt.previous_poses)
+
+    def test_missing_association_hides_without_watchdog_callback(self):
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.calibration = self.Cal()
+        result = process_frame(rt, 0, self.frame())
+        self.assertNotIn(0, result.tracked_hands)
+        self.assertIn(0, rt.previous_poses)
+
+    def test_valid_reverification_restores_display_and_scopes_associations(self):
+        import run_yolo_obb_umetrack_replay as replay
+        outputs = [{0: self.pose(), 1: self.pose()}] * 3
+        rt = self.runtime(outputs, {})
+        rt.calibration = self.Cal()
+        rt.coordinator.should_detect = lambda i, tracked: True
+        corners = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
+        associations = {0: {0: corners, 1: corners}, 1: {0: corners, 1: corners}}
+        decisions = iter([(True, "ok"), (True, "ok"), (False, "iou_below_threshold"),
+                          (True, "ok"), (True, "ok"), (True, "ok")])
+        rt.watchdog_fn = lambda _d, _o, _f: next(decisions)
+        with patch.object(replay, "_associate_current_obbs", return_value=associations):
+            first = process_frame(rt, 0, self.frame())
+            invalid = process_frame(rt, 1, self.frame())
+            restored = process_frame(rt, 2, self.frame())
+        self.assertEqual(set(first.associated_obbs), {0, 1})
+        self.assertNotIn(0, invalid.tracked_hands)
+        self.assertIn(1, invalid.tracked_hands)
+        self.assertIn(0, restored.tracked_hands)
+
     def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
         rt = self.runtime([{0: self.pose()}, {}], {0: seed})
@@ -605,10 +641,10 @@ class ReplayMatrixTests(unittest.TestCase):
         rt.calibration = object()
         process_frame(rt, 0, self.frame())
         process_frame(rt, 1, self.frame())
-        self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.TRACKING)
+        self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.ABSENT)
         self.assertEqual(rt.coordinator.get_state(1), HandLifecycle.ABSENT)
         self.assertIn(1, rt.coordinator.seedable_hands())
-        self.assertNotIn(0, rt.coordinator.seedable_hands())
+        self.assertIn(0, rt.coordinator.seedable_hands())
 
     def test_empty_association_does_not_accept_unverified_seed(self):
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()},
