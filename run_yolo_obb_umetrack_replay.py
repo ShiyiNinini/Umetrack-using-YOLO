@@ -282,6 +282,22 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         if not np.isfinite(consistency) or consistency > runtime.max_depth_consistency_mm:
             raise ValueError(f"hand {hand} depth consistency exceeds threshold")
     seed_candidates = dict(seeds)
+    watchdog_cache = {}
+    if run_yolo:
+        for hand in poses:
+            if hand in seed_candidates:
+                continue
+            association = current_obbs.get(int(hand))
+            if association is not None and (not isinstance(association, Mapping) or set(association) != {0, 1}):
+                raise ValueError(f"hand {hand} stereo association must contain views 0 and 1")
+            if runtime.watchdog_fn is not None:
+                value = runtime.watchdog_fn(detections, runtime.projection_observations.get(int(hand)), stereo_frame)
+                if not isinstance(value, tuple) or len(value) != 2:
+                    raise ValueError("watchdog decision must be (bool, reason)")
+                valid, reason = value
+                if not isinstance(valid, bool) or not isinstance(reason, str) or (valid and reason != "ok") or (not valid and (not reason or reason == "ok")):
+                    raise ValueError("watchdog decision is incoherent")
+                watchdog_cache[int(hand)] = (valid, reason)
     seed_decisions: dict[int, dict[str, Any]] = {}
     rejected_seeds: set[int] = set()
     if seed_candidates:
@@ -336,8 +352,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 missing_association = not isinstance(association, Mapping) or set(association) != {0, 1}
                 if runtime.watchdog_fn is not None:
                     observation = runtime.projection_observations.get(int(hand))
-                    callback_valid, callback_reason = runtime.watchdog_fn(detections, observation, stereo_frame)
-                    valid, reason = bool(callback_valid), str(callback_reason)
+                    valid, reason = watchdog_cache[int(hand)]
                     if missing_association:
                         valid, reason = False, "missing_projection_observations"
                     decisions[int(hand)] = {"valid": valid, "reason": reason}
