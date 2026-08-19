@@ -268,16 +268,12 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     # A tracker disappearance is a hard loss.  An anomalous pose, by contrast,
     # remains internal during the coordinator's short recovery grace period.
     lost = set(previous) - set(poses)
-    if lost and hasattr(runtime.tracker, "reset_history"):
-        runtime.tracker.reset_history(sorted(lost))
     for hand in lost:
-        runtime.displayable_hands.discard(int(hand))
-        if hasattr(runtime.coordinator, "mark_absent"):
-            runtime.coordinator.mark_absent(int(hand))
+        pass
     current_obbs = _associate_current_obbs(runtime, detections, previous) if run_yolo else {}
     used_association = bool(current_obbs)
-    runtime.projection_observations = _build_projection_observations(runtime, poses, current_obbs, stereo_frame)
-    for hand, observation in runtime.projection_observations.items():
+    projection_observations = _build_projection_observations(runtime, poses, current_obbs, stereo_frame)
+    for hand, observation in projection_observations.items():
         consistency = observation.get("depth_consistency")
         if not np.isfinite(consistency) or consistency > runtime.max_depth_consistency_mm:
             raise ValueError(f"hand {hand} depth consistency exceeds threshold")
@@ -291,7 +287,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             if association is not None and (not isinstance(association, Mapping) or set(association) != {0, 1}):
                 raise ValueError(f"hand {hand} stereo association must contain views 0 and 1")
             if runtime.watchdog_fn is not None:
-                value = runtime.watchdog_fn(detections, runtime.projection_observations.get(int(hand)), stereo_frame)
+                value = runtime.watchdog_fn(detections, projection_observations.get(int(hand)), stereo_frame)
                 if not isinstance(value, tuple) or len(value) != 2:
                     raise ValueError("watchdog decision must be (bool, reason)")
                 valid, reason = value
@@ -301,12 +297,12 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     seed_decisions: dict[int, dict[str, Any]] = {}
     rejected_seeds: set[int] = set()
     if seed_candidates:
-        missing = set(seed_candidates) - set(runtime.projection_observations)
+        missing = set(seed_candidates) - set(projection_observations)
         if missing:
             raise ValueError(f"seeded hands missing projection observations: {sorted(missing)}")
         sizes = {0: (stereo_frame.left.shape[1], stereo_frame.left.shape[0]), 1: (stereo_frame.right.shape[1], stereo_frame.right.shape[0])}
         for hand in seed_candidates:
-            observation = runtime.projection_observations[hand]
+            observation = projection_observations[hand]
             if set(observation.get("obbs", {})) != {0, 1}:
                 raise ValueError(f"seeded hand {hand} missing stereo OBB observations")
             if not used_association:
@@ -351,7 +347,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 # own accepted stereo pair, regardless of a custom watchdog.
                 missing_association = not isinstance(association, Mapping) or set(association) != {0, 1}
                 if runtime.watchdog_fn is not None:
-                    observation = runtime.projection_observations.get(int(hand))
+                    observation = projection_observations.get(int(hand))
                     valid, reason = watchdog_cache[int(hand)]
                     if missing_association:
                         valid, reason = False, "missing_projection_observations"
@@ -390,6 +386,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         runtime.projection_observations.pop(hand, None)
         if hasattr(runtime.tracker, "reset_history"):
             runtime.tracker.reset_history([hand])
+    runtime.projection_observations = projection_observations
     runtime.previous_poses = poses
     display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
     display_seeds = {h: seed for h, seed in seeds.items() if h in runtime.displayable_hands}
