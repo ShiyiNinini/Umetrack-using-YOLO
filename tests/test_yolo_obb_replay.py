@@ -125,6 +125,12 @@ class StereoVideoCaptureTests(unittest.TestCase):
 
 
 class ReplayRuntimeTests(unittest.TestCase):
+    def test_runtime_exposes_displayable_hands_and_frame_associations(self):
+        runtime = self.runtime(object(), object())
+        self.assertEqual(runtime.displayable_hands, set())
+        result = FrameResult(0, False)
+        self.assertEqual(result.associated_obbs, {})
+
     class Coordinator:
         def __init__(self): self.calls = []; self.states = {0: "absent", 1: "absent"}
         def should_detect(self, index, tracked): self.calls.append((index, tracked)); return index == 0
@@ -503,6 +509,17 @@ class ReplayMatrixTests(unittest.TestCase):
         measurement = evaluate_watchdog({0: good, 1: good}, {v: d.corners for v, d in obbs[0].items()}, image_size={0: (848,800), 1: (848,800)})
         self.assertTrue(measurement.valid)
 
+    def test_frame_result_associations_are_jsonable_and_hand_scoped(self):
+        import json
+        corners = np.array([[1, 1], [3, 1], [3, 3], [1, 3]], float)
+        left = type("D", (), {"corners": corners})()
+        right = type("D", (), {"corners": corners})()
+        result = FrameResult(0, True, tracked_hands={0: object()},
+                             associated_obbs={0: {0: left, 1: right}})
+        payload = result.to_jsonable()
+        self.assertEqual(set(payload["associated_obbs"]), {"0"})
+        json.dumps(payload, allow_nan=False)
+
     def test_invalid_detector_verifications_accumulate_until_recovering(self):
         from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
         outputs = [{0: self.pose()}, {0: self.pose()}, {0: self.pose()}]
@@ -511,9 +528,32 @@ class ReplayMatrixTests(unittest.TestCase):
         rt.calibration = self.Cal()
         rt.watchdog_fn = lambda _d, _o, _f: (False, "iou_below_threshold")
         for index in range(3):
-            process_frame(rt, index, self.frame())
+            result = process_frame(rt, index, self.frame())
+            if index < 2:
+                self.assertNotIn(0, result.tracked_hands)
+                self.assertIn(0, rt.previous_poses)
+            else:
+                self.assertNotIn(0, rt.previous_poses)
         self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
         self.assertEqual(rt.coordinator.anomaly_streaks[0], 3)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+
+    def test_hidden_grace_pose_stays_hidden_on_tracking_only_frame(self):
+        outputs = [{0: self.pose()}, {0: self.pose()}, {0: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.calibration = self.Cal()
+        rt.coordinator.should_detect = lambda i, tracked: i in (0, 1)
+        i_state = [True, False]
+        def watchdog(_d, _o, _f):
+            valid = i_state.pop(0)
+            return valid, "ok" if valid else "iou_below_threshold"
+        rt.watchdog_fn = watchdog
+        process_frame(rt, 0, self.frame())
+        invalid = process_frame(rt, 1, self.frame())
+        hidden = process_frame(rt, 2, self.frame())
+        self.assertNotIn(0, invalid.tracked_hands)
+        self.assertNotIn(0, hidden.tracked_hands)
+        self.assertIn(0, rt.previous_poses)
 
     def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()

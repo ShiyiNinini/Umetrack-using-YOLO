@@ -73,10 +73,17 @@ class FrameResult:
     detections: Any = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    associated_obbs: dict[int, Any] = field(default_factory=dict)
 
     def to_jsonable(self) -> dict[str, Any]:
+        associated = {
+            int(hand): {int(view): getattr(det, "corners", det) for view, det in per_hand.items()}
+            if isinstance(per_hand, Mapping) else per_hand
+            for hand, per_hand in self.associated_obbs.items()
+        }
         return _jsonable({"frame_index": self.frame_index, "detection_ran": self.detection_ran,
                           "tracked_hands": sorted(self.tracked_hands), "seeded_hands": sorted(self.seeds),
+                          "associated_obbs": associated,
                           "error": self.error, "diagnostics": self.diagnostics})
 
 FrameDiagnostics = FrameResult
@@ -94,6 +101,7 @@ class ReplayRuntime:
     camera_angles: tuple[float, float] = (0.0, 0.0)
     min_num_crops: int = 2
     previous_poses: dict[int, Any] = field(default_factory=dict)
+    displayable_hands: set[int] = field(default_factory=set)
     previous_landmarks: dict[int, Any] = field(default_factory=dict)
     frame_results: list[FrameResult] = field(default_factory=list)
     watchdog_fn: Callable[[Any, Any, Any], Any] | None = None
@@ -220,7 +228,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     raise ValueError(f"calibration {attr} {expected} does not match frame {actual}")
     input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
     previous = dict(runtime.previous_poses)
-    tracked_ids = sorted(previous)
+    tracked_ids = sorted(set(previous) & set(runtime.displayable_hands))
     run_yolo = bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
     detections = []
     seeds: dict[int, Any] = {}
@@ -257,11 +265,13 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         runtime.frame_results.append(fr)
         raise
     poses = dict(getattr(result, "hand_poses", result if isinstance(result, Mapping) else {}))
-    # Only newly lost hands are reset; a hand which remains tracked keeps memory.
+    # A tracker disappearance is a hard loss.  An anomalous pose, by contrast,
+    # remains internal during the coordinator's short recovery grace period.
     lost = set(previous) - set(poses)
     if lost and hasattr(runtime.tracker, "reset_history"):
         runtime.tracker.reset_history(sorted(lost))
     for hand in lost:
+        runtime.displayable_hands.discard(int(hand))
         if hasattr(runtime.coordinator, "mark_absent"):
             runtime.coordinator.mark_absent(int(hand))
     current_obbs = _associate_current_obbs(runtime, detections, previous) if run_yolo else {}
@@ -294,35 +304,72 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         seeds = {hand: value for hand, value in seed_candidates.items() if hand not in rejected_seeds}
         for hand in seeds:
             runtime.coordinator.accept_seed(hand)
+            runtime.displayable_hands.add(int(hand))
         if rejected_seeds:
             for hand in rejected_seeds:
                 poses.pop(hand, None)
+                runtime.displayable_hands.discard(int(hand))
                 runtime.projection_observations.pop(hand, None)
                 if hasattr(runtime.tracker, "reset_history"):
                     runtime.tracker.reset_history([int(hand)])
                 if hasattr(runtime.coordinator, "mark_recovering"):
                     runtime.coordinator.mark_recovering(int(hand))
     decisions: dict[int, dict[str, Any]] = dict(seed_decisions)
-    for hand in poses:
+    purge: set[int] = set()
+    for hand in list(poses):
         # Watchdog observations are meaningful only on detector verification
         # frames; tracking-only frames must not advance anomaly streaks.
-        if run_yolo and runtime.watchdog_fn is not None:
-            observation = runtime.projection_observations.get(int(hand))
-            valid, reason = runtime.watchdog_fn(detections, observation, stereo_frame)
-            decisions[int(hand)] = {"valid": bool(valid), "reason": str(reason)}
+        if run_yolo:
+            if int(hand) in seed_decisions:
+                decision = seed_decisions[int(hand)]
+                valid, reason = bool(decision["valid"]), str(decision["reason"])
+            elif runtime.watchdog_fn is not None:
+                observation = runtime.projection_observations.get(int(hand))
+                valid, reason = runtime.watchdog_fn(detections, observation, stereo_frame)
+                valid, reason = bool(valid), str(reason)
+                decisions[int(hand)] = {"valid": valid, "reason": reason}
+            else:
+                valid, reason = True, "ok"
+                decisions[int(hand)] = {"valid": True, "reason": "ok"}
+            if valid:
+                runtime.displayable_hands.add(int(hand))
+            else:
+                # Hide immediately, but retain the internal pose until the
+                # coordinator reports that this hand has entered recovery.
+                runtime.displayable_hands.discard(int(hand))
+            newly_recovering = set()
             if hasattr(runtime.coordinator, "observe"):
-                runtime.coordinator.observe(int(hand), bool(valid), "ok" if valid else str(reason))
+                newly_recovering = runtime.coordinator.observe(
+                    int(hand), valid, "ok" if valid else reason
+                ) or set()
+            if int(hand) in newly_recovering:
+                purge.add(int(hand))
         else:
             state = getattr(runtime.coordinator, "get_state", lambda _h: HandLifecycle.TRACKING)(int(hand))
             if str(state).lower() in ("absent", "detecting", "handlifecycle.absent", "handlifecycle.detecting"):
                 runtime.coordinator.mark_tracked(int(hand))
+            if int(hand) in runtime.displayable_hands:
+                continue
+            # A pose hidden on a detector frame must not reappear merely
+            # because tracking continued on an intervening frame.
+
+    for hand in purge:
+        poses.pop(hand, None)
+        runtime.displayable_hands.discard(hand)
+        runtime.projection_observations.pop(hand, None)
+        if hasattr(runtime.tracker, "reset_history"):
+            runtime.tracker.reset_history([hand])
     runtime.previous_poses = poses
-    fr = FrameResult(frame_index, run_yolo, poses, seeds, detections,
+    display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
+    display_seeds = {h: seed for h, seed in seeds.items() if h in runtime.displayable_hands}
+    associated_obbs = {h: value for h, value in current_obbs.items() if h in runtime.displayable_hands}
+    fr = FrameResult(frame_index, run_yolo, display_poses, display_seeds, detections,
                      {"bootstrap_failures": bootstrap_failures,
-                      "hands": {str(h): {"tracked": h in poses,
-                                          "landmarks": (runtime.projection_observations.get(h) or {}).get("landmarks").tolist() if h in runtime.projection_observations else None,
-                                          "raw": (runtime.projection_observations.get(h) or {}).get("projected"),
+                      "hands": {str(h): {"tracked": h in display_poses,
+                                          "landmarks": (runtime.projection_observations.get(h) or {}).get("landmarks").tolist() if h in display_poses and h in runtime.projection_observations else None,
+                                          "raw": (runtime.projection_observations.get(h) or {}).get("projected") if h in display_poses else None,
                                           "decision": decisions.get(h)} for h in (0, 1)}})
+    fr.associated_obbs = associated_obbs
     runtime.frame_results.append(fr)
     return fr
 
