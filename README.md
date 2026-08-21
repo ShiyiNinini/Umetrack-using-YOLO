@@ -242,7 +242,18 @@ kept only as an internal anomaly-grace candidate and is not displayed.
 Detection cadence is state-dependent: when only one hand is tracked, or a hand
 is recovering, discovery/recovery uses `--search-interval` (default `10`);
 when both hands are stable, verification uses `--verify-interval` (default
-`30`). Both options can be overridden on the command line.
+`30`, the stable two-hand default). Both options can be overridden on the
+command line.
+
+For each hand, pose health is checked on processed frames. If the tracker
+output is missing, more than 50% of projected landmarks fall outside either
+view, or the wrist jumps by more than 150 mm, that hand requests exactly one
+YOLO attempt on the next processed frame. A strict valid two-view candidate
+may restore only that hand early, before the normal three-anomaly fallback.
+If no candidate is available, the hand retains its internal grace state and
+the existing `max_anomalies=3` fallback; it does not hot-loop. A healthy
+sibling hand is not reset. This remains YOLO-only (no MediaPipe/Palm), with
+the existing default intervals, models, and confidence unchanged.
 
 The JSON must describe two `KANNALA_BRANDT4` cameras at native `848x800`.
 Startup compares every intrinsic/distortion/extrinsic value against the active
@@ -251,14 +262,19 @@ T265 factory calibration and refuses mismatched or generic pinhole calibration.
 ```bash
 conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
   --calibration /Users/nishiyi/Documents/FYP/T265-dataset/t265_calibration.json \
-  --yolo-model /Users/nishiyi/Documents/FYP/best.pt \
-  --preview --json-output --max-frames 300
+  --yolo-model /Users/nishiyi/Documents/FYP/best_v4.pt \
+  --preview --json-output --verify-interval 30 --search-interval 10 \
+  --max-frames 600 > /private/tmp/t265_adaptive_crossing.jsonl
 ```
 
 Preview controls are `S` (save a frame), `R` (reset hand tracking), and
 `Q`/`Esc` (quit). Without `--preview`, JSON records are printed only when
-`--json-output` is supplied. The command above is bounded to 300 frames and
-uses the current CLI options and absolute calibration/model paths.
+`--json-output` is supplied. The command above is bounded to 600 frames and
+uses the current CLI options and absolute calibration/model paths. Hardware
+latency or recovery success must be confirmed from the JSON, including
+`forced_detection_hands`, `early_seed_status`, and each hand's lifecycle,
+anomaly streak, and pose-health fields; this example does not claim those
+results in advance.
 
 
 
