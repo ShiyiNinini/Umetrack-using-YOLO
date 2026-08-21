@@ -1228,6 +1228,32 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertIn(1, rt.previous_poses)
         self.assertEqual(rt.tracker.reset_calls, [[0]])
 
+    def test_process_rejects_fractional_tracker_hand_id(self):
+        for key in (0.5, 1.0, "0", True, 2):
+            with self.subTest(key=key):
+                rt = self.runtime([{key: self.pose()}], {})
+                with self.assertRaisesRegex(ValueError, "hand index"):
+                    process_frame(rt, 0, self.frame())
+
+    def test_process_rejects_nonexact_bootstrap_and_association_hand_ids(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0.5: seed})
+        with self.assertRaisesRegex(ValueError, "bootstrap hand index"):
+            process_frame(rt, 0, self.frame())
+        rt = self.runtime([{0: self.pose()}], {})
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={"0": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}}), self.assertRaisesRegex(ValueError, "current OBB hand index"):
+            process_frame(rt, 0, self.frame())
+
+    def test_process_rejects_boolean_or_fractional_force_and_suspect_ids(self):
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.force_detect_hands = {True}
+        with self.assertRaisesRegex(ValueError, "force_detect_hands"):
+            process_frame(rt, 0, self.frame())
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.suspect_hands = {"0"}
+        with self.assertRaisesRegex(ValueError, "suspect_hands"):
+            process_frame(rt, 0, self.frame())
+
     def test_nonfinite_early_seed_detection_is_rejected_before_reset(self):
         bad = np.full((4, 2), np.nan)
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: bad, 1: np.zeros((4, 2))}})()

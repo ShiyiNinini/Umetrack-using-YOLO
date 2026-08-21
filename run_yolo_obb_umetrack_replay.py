@@ -10,6 +10,7 @@ import itertools
 import argparse
 import json
 import math
+from numbers import Integral
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -27,6 +28,13 @@ from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 
 
 DEFAULT_MODEL = str(Path(__file__).resolve().parent / "best.pt")
+
+
+def _hand_id(value: Any, *, name: str = "hand index") -> int:
+    """Validate and normalize one external hand identifier exactly once."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) not in (0, 1):
+        raise ValueError(f"{name} must be an exact hand index 0 or 1")
+    return int(value)
 
 
 def _jsonable(value: Any) -> Any:
@@ -167,8 +175,7 @@ def _validate_tracking(result: Any) -> None:
     if not isinstance(poses, Mapping):
         raise ValueError("tracker result must contain hand_poses mapping")
     for hand, pose in poses.items():
-        if int(hand) not in (0, 1):
-            raise ValueError("tracker returned invalid hand index")
+        _hand_id(hand, name="tracker hand index")
         for name in ("pose", "landmarks", "joints"):
             value = getattr(pose, name, None)
             if value is not None:
@@ -296,17 +303,17 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     raise ValueError(f"calibration {attr} {expected} does not match frame {actual}")
     input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
     previous = dict(runtime.previous_poses)
-    suspect_at_frame_start = set(runtime.suspect_hands)
+    suspect_at_frame_start = {_hand_id(hand, name="suspect_hands hand index")
+                              for hand in runtime.suspect_hands}
     tracked_ids = sorted(set(previous) & set(runtime.displayable_hands))
-    forced_detection_hands = set(runtime.force_detect_hands)
-    if any(hand not in (0, 1) for hand in forced_detection_hands):
-        raise ValueError("force_detect_hands must contain exact IDs 0 and 1")
+    forced_detection_hands = {_hand_id(hand, name="force_detect_hands hand index")
+                              for hand in runtime.force_detect_hands}
     run_yolo = bool(forced_detection_hands) or bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
     detections = []
     seeds: dict[int, Any] = {}
     bootstrap_failures: dict[str, Any] = {}
     bootstrap_previous = {h: pose for h, pose in previous.items()
-                          if h not in runtime.suspect_hands}
+                          if h not in suspect_at_frame_start}
     early_attempts: set[int] = set()
     early_reset_hands: set[int] = set()
     early_status: dict[int, str] = {}
@@ -324,17 +331,15 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         allowed = {h for h in runtime.coordinator.seedable_hands()
                    if str(getattr(runtime.coordinator, "get_state", lambda x: "absent")(h)).lower()
                    in ("absent", "recovering", "handlifecycle.absent", "handlifecycle.recovering")}
-        lifecycle_allowed = {int(hand) for hand in allowed}
-        allowed |= {int(hand) for hand in runtime.suspect_hands}
+        lifecycle_allowed = {_hand_id(hand, name="seedable hand index") for hand in allowed}
+        allowed = lifecycle_allowed | suspect_at_frame_start
         seeds = {}
         for key, value in raw_seeds.items():
-            hand = int(key)
-            if hand not in (0, 1):
-                raise ValueError("bootstrap returned invalid hand index")
+            hand = _hand_id(key, name="bootstrap hand index")
             if hand in allowed:
                 _validate_seed_payload(value)
                 seeds[hand] = value
-        early_attempts = {hand for hand in seeds if hand in runtime.suspect_hands
+        early_attempts = {hand for hand in seeds if hand in suspect_at_frame_start
                           and hand not in lifecycle_allowed}
         # Association is detector-derived input and must be checked before an
         # early history reset or tracker inference can mutate anything else.
@@ -342,6 +347,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         if not isinstance(current_obbs, Mapping):
             raise ValueError("current OBB association must be a mapping")
         for hand, association in current_obbs.items():
+            _hand_id(hand, name="current OBB hand index")
             if int(hand) not in (0, 1):
                 raise ValueError("current OBB association returned invalid hand index")
             if not isinstance(association, Mapping) or set(association) != {0, 1}:
@@ -374,7 +380,13 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                           "forced_detection_hands": sorted(forced_detection_hands)}, str(exc))
         runtime.frame_results.append(fr)
         raise
-    poses = dict(getattr(result, "hand_poses", result if isinstance(result, Mapping) else {}))
+    raw_poses = getattr(result, "hand_poses", result if isinstance(result, Mapping) else {})
+    poses = {}
+    for key, pose in raw_poses.items():
+        hand = _hand_id(key, name="tracker hand index")
+        if hand in poses:
+            raise ValueError("tracker returned duplicate normalized hand index")
+        poses[hand] = pose
     # A tracker disappearance is a hard loss.  An anomalous pose, by contrast,
     # remains internal during the coordinator's short recovery grace period.
     lost = set(previous) - set(poses)
