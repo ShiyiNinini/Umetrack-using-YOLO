@@ -148,13 +148,12 @@ def _validate_seed_payload(seed: Any) -> None:
     if not _valid_seed(seed):
         raise ValueError("seeded hand must contain both views")
     detections = getattr(seed, "detections", None)
-    if detections is not None:
-        if set(detections) != {0, 1}:
-            raise ValueError("seed detections must contain both views")
-        for detection in detections.values():
-            corners = np.asarray(getattr(detection, "corners", detection))
-            if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
-                raise ValueError("seed OBB corners must be finite (4, 2)")
+    if not isinstance(detections, Mapping) or set(detections) != {0, 1}:
+        raise ValueError("seed detections must contain both views")
+    for detection in detections.values():
+        corners = np.asarray(getattr(detection, "corners", detection))
+        if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
+            raise ValueError("seed OBB corners must be finite (4, 2)")
     for name in ("landmarks", "pose"):
         value = getattr(seed, name, None)
         if value is not None:
@@ -305,17 +304,27 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     detections = []
     seeds: dict[int, Any] = {}
     bootstrap_failures: dict[str, Any] = {}
+    bootstrap_previous = {h: pose for h, pose in previous.items()
+                          if h not in runtime.suspect_hands}
+    early_attempts: set[int] = set()
+    early_reset_hands: set[int] = set()
+    early_status: dict[int, str] = {}
+    current_obbs: dict[int, Any] = {}
     if run_yolo:
         # A forced request is a scheduler token: consume it when the detector
         # attempt begins, even if detection or later frame processing fails.
         if forced_detection_hands:
             runtime.force_detect_hands.difference_update(forced_detection_hands)
         detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
-        raw_seeds = runtime.bootstrap.seed(input_frame, detections, previous)
+        raw_seeds = runtime.bootstrap.seed(input_frame, detections, bootstrap_previous)
+        if not isinstance(raw_seeds, Mapping):
+            raise ValueError("bootstrap seeds must be a mapping")
         bootstrap_failures = _jsonable(getattr(runtime.bootstrap, "last_failures", {}))
         allowed = {h for h in runtime.coordinator.seedable_hands()
                    if str(getattr(runtime.coordinator, "get_state", lambda x: "absent")(h)).lower()
                    in ("absent", "recovering", "handlifecycle.absent", "handlifecycle.recovering")}
+        lifecycle_allowed = {int(hand) for hand in allowed}
+        allowed |= {int(hand) for hand in runtime.suspect_hands}
         seeds = {}
         for key, value in raw_seeds.items():
             hand = int(key)
@@ -324,9 +333,28 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             if hand in allowed:
                 _validate_seed_payload(value)
                 seeds[hand] = value
+        early_attempts = {hand for hand in seeds if hand in runtime.suspect_hands
+                          and hand not in lifecycle_allowed}
+        # Association is detector-derived input and must be checked before an
+        # early history reset or tracker inference can mutate anything else.
+        current_obbs = _associate_current_obbs(runtime, detections, bootstrap_previous)
+        if not isinstance(current_obbs, Mapping):
+            raise ValueError("current OBB association must be a mapping")
+        for hand, association in current_obbs.items():
+            if int(hand) not in (0, 1):
+                raise ValueError("current OBB association returned invalid hand index")
+            if not isinstance(association, Mapping) or set(association) != {0, 1}:
+                raise ValueError(f"hand {hand} stereo association must contain views 0 and 1")
+        # Reset only a suspect hand's temporal history, after all seed payloads
+        # have been validated and immediately before the single tracker call.
         # Seed acceptance is deferred until the first stereo projection passes
         # the watchdog below; a detector crop can be structurally valid but
         # still geometrically inconsistent with the UmeTrack output.
+    if run_yolo and early_attempts:
+        if hasattr(runtime.tracker, "reset_history"):
+            for hand in sorted(early_attempts):
+                runtime.tracker.reset_history([int(hand)])
+                early_reset_hands.add(int(hand))
     try:
         result = track_frame_with_seed_crops(
             runtime.tracker, input_frame, runtime.hand_model, previous, seeds,
@@ -345,7 +373,6 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     # A tracker disappearance is a hard loss.  An anomalous pose, by contrast,
     # remains internal during the coordinator's short recovery grace period.
     lost = set(previous) - set(poses)
-    current_obbs = _associate_current_obbs(runtime, detections, previous) if run_yolo else {}
     used_association = bool(current_obbs)
     projection_observations = _build_projection_observations(runtime, poses, current_obbs, stereo_frame)
     for hand, observation in projection_observations.items():
@@ -383,6 +410,21 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 raise ValueError(f"seeded hand {hand} missing stereo OBB observations")
             if not used_association:
                 raise ValueError(f"seeded hand {hand} missing stereo OBB association")
+            association = current_obbs.get(hand)
+            seed_detections = getattr(seed_candidates[hand], "detections", None)
+            owns_association = isinstance(association, Mapping) and isinstance(seed_detections, Mapping) \
+                and set(seed_detections) == {0, 1}
+            if owns_association:
+                for view in (0, 1):
+                    expected = np.asarray(getattr(seed_detections[view], "corners", seed_detections[view]), dtype=float)
+                    actual = np.asarray(getattr(association[view], "corners", association[view]), dtype=float)
+                    if expected.shape != (4, 2) or actual.shape != (4, 2) or not np.allclose(expected, actual):
+                        owns_association = False
+                        break
+            if not owns_association:
+                rejected_seeds.add(int(hand))
+                seed_decisions[int(hand)] = {"valid": False, "reason": "identity_mismatch"}
+                continue
             measurement = evaluate_watchdog(observation["projected"], observation["obbs"], image_size=sizes)
             if not measurement.valid:
                 rejected_seeds.add(int(hand))
@@ -401,9 +443,11 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     runtime.coordinator.observe(int(hand), False, str(seed_decisions[int(hand)]["reason"]))
                 poses.pop(hand, None)
                 runtime.displayable_hands.discard(int(hand))
+                projection_observations.pop(hand, None)
                 runtime.projection_observations.pop(hand, None)
                 if hasattr(runtime.tracker, "reset_history"):
-                    runtime.tracker.reset_history([int(hand)])
+                    if int(hand) not in early_reset_hands:
+                        runtime.tracker.reset_history([int(hand)])
                 if hasattr(runtime.coordinator, "mark_recovering"):
                     runtime.coordinator.mark_recovering(int(hand))
     for hand, measurement in pose_health.items():
@@ -480,9 +524,11 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     for hand in purge:
         poses.pop(hand, None)
         runtime.displayable_hands.discard(hand)
+        projection_observations.pop(hand, None)
         runtime.projection_observations.pop(hand, None)
         if hasattr(runtime.tracker, "reset_history"):
-            runtime.tracker.reset_history([hand])
+            if hand not in early_reset_hands:
+                runtime.tracker.reset_history([hand])
     if lost:
         if hasattr(runtime.tracker, "reset_history"):
             runtime.tracker.reset_history(sorted(lost))
@@ -492,12 +538,23 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 runtime.coordinator.mark_absent(int(hand))
     runtime.projection_observations = projection_observations
     runtime.previous_poses = poses
+    if run_yolo:
+        for hand in sorted(runtime.suspect_hands):
+            if hand in early_attempts:
+                early_status[hand] = "accepted" if hand in seeds and hand not in rejected_seeds else "rejected"
+            elif hand not in seeds:
+                # Tracking output alone is only an internal grace pose while a
+                # suspect waits for its scheduled detector verification.
+                runtime.displayable_hands.discard(hand)
+                early_status[hand] = "unavailable"
+        runtime.early_seed_status = early_status
     display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
     display_seeds = {h: seed for h, seed in seeds.items() if h in runtime.displayable_hands}
     associated_obbs = {h: value for h, value in current_obbs.items() if h in runtime.displayable_hands}
     fr = FrameResult(frame_index, run_yolo, display_poses, display_seeds, detections,
                      {"bootstrap_failures": bootstrap_failures,
                       "forced_detection_hands": sorted(forced_detection_hands),
+                      "early_seed_status": {str(h): status for h, status in runtime.early_seed_status.items()},
                       "pose_health": {str(h): measurement.to_jsonable()
                                       for h, measurement in pose_health.items()},
                       "hands": {str(h): {"tracked": h in display_poses,

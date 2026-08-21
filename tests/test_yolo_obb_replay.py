@@ -1092,6 +1092,47 @@ class ReplayMatrixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stereo OBB"):
             process_frame(rt, 0, self.frame())
 
+    def test_suspect_tracking_state_accepts_early_stereo_seed(self):
+        """A suspect hand may be reseeded while lifecycle state is tracking."""
+        seed = type("S", (), {
+            "crop_cameras": {0: object(), 1: object()},
+            "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))},
+        })()
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], {0: seed})
+        rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.suspect_hands = {0}
+        rt.displayable_hands = {1}
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        associations = {0: seed.detections, 1: seed.detections}
+        observed = []
+        rt.coordinator.observe = lambda h, valid, reason: observed.append((h, valid, reason)) or set()
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=associations), \
+                patch("run_yolo_obb_umetrack_replay.evaluate_watchdog", return_value=type("M", (), {"valid": True, "reason": "ok"})()):
+            result = process_frame(rt, 0, self.frame())
+        self.assertIn(0, result.tracked_hands)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+        self.assertIn((0, True, "ok"), observed)
+        self.assertEqual(sum(hand == 0 for hand, _valid, _reason in observed), 1)
+        self.assertEqual(rt.early_seed_status, {0: "accepted"})
+
+    def test_bootstrap_previous_excludes_only_suspect_and_keeps_sibling(self):
+        seed = type("S", (), {
+            "crop_cameras": {0: object(), 1: object()},
+            "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))},
+        })()
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}, {0: self.pose(), 1: self.pose()}], {})
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        rt.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt.displayable_hands = {0, 1}
+        rt.suspect_hands = {0}
+        seen = []
+        rt.bootstrap.seed = lambda _f, _d, previous: seen.append(dict(previous)) or {}
+        process_frame(rt, 0, self.frame())
+        self.assertEqual(set(seen[0]), {1})
+        rt.suspect_hands = {1}
+        process_frame(rt, 1, self.frame())
+        self.assertEqual(set(seen[1]), {0})
+
     def test_main_writer_uses_actual_stereo_dimensions(self):
         import run_yolo_obb_umetrack_replay as replay
         class Capture:
