@@ -1029,7 +1029,8 @@ class TrackingCoordinatorTests(unittest.TestCase):
 
 class OverlayTests(unittest.TestCase):
     def test_hand_styles_use_distinct_colors_and_labels(self):
-        self.assertNotEqual(HAND_STYLES[0].color, HAND_STYLES[1].color)
+        self.assertEqual(HAND_STYLES[0].color, (0, 255, 0))
+        self.assertEqual(HAND_STYLES[1].color, (127, 0, 255))
         self.assertEqual(HAND_STYLES[0].label, "L/0")
         self.assertEqual(HAND_STYLES[1].label, "R/1")
 

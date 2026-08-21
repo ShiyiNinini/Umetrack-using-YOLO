@@ -30,7 +30,7 @@ class HandStyle:
 
 HAND_STYLES = {
     0: HandStyle((0, 255, 0), "L/0"),
-    1: HandStyle((255, 0, 255), "R/1"),
+    1: HandStyle((127, 0, 255), "R/1"),
 }
 
 
