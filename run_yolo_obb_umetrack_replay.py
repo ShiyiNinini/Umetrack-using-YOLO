@@ -306,6 +306,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     seeds: dict[int, Any] = {}
     bootstrap_failures: dict[str, Any] = {}
     if run_yolo:
+        # A forced request is a scheduler token: consume it when the detector
+        # attempt begins, even if detection or later frame processing fails.
+        if forced_detection_hands:
+            runtime.force_detect_hands.difference_update(forced_detection_hands)
         detections = runtime.detector.detect([stereo_frame.left, stereo_frame.right])
         raw_seeds = runtime.bootstrap.seed(input_frame, detections, previous)
         bootstrap_failures = _jsonable(getattr(runtime.bootstrap, "last_failures", {}))
@@ -333,7 +337,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             runtime.pose_validator(result, input_frame)
     except Exception as exc:
         fr = FrameResult(frame_index, run_yolo, {}, seeds, detections,
-                         {"bootstrap_failures": bootstrap_failures}, str(exc))
+                         {"bootstrap_failures": bootstrap_failures,
+                          "forced_detection_hands": sorted(forced_detection_hands)}, str(exc))
         runtime.frame_results.append(fr)
         raise
     poses = dict(getattr(result, "hand_poses", result if isinstance(result, Mapping) else {}))

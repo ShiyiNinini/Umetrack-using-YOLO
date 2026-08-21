@@ -377,6 +377,57 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertEqual(rt.suspect_hands, {0})
         self.assertEqual(rt.force_detect_hands, {0})
 
+    def test_forced_detector_failure_consumes_force_without_state_commit(self):
+        class FailingDetector:
+            calls = 0
+            def detect(self, _images):
+                self.calls += 1
+                raise RuntimeError("detector failed")
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.detector = FailingDetector()
+        rt.calibration = object()
+        rt.coordinator.should_detect = lambda _i, _tracked: False
+        rt.force_detect_hands = {0}
+        rt.previous_poses = {0: self.pose()}
+        rt.displayable_hands = {0}
+        before = (dict(rt.coordinator.states), set(rt.displayable_hands), dict(rt.previous_poses),
+                  list(rt.tracker.reset_calls))
+        with self.assertRaises(RuntimeError):
+            process_frame(rt, 1, self.frame())
+        self.assertEqual(rt.detector.calls, 1)
+        self.assertEqual(rt.force_detect_hands, set())
+        self.assertEqual((dict(rt.coordinator.states), set(rt.displayable_hands), dict(rt.previous_poses),
+                          list(rt.tracker.reset_calls)), before)
+
+    def test_forced_tracker_failure_consumes_force_and_reports_forced_ids(self):
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.calibration = object()
+        rt.coordinator.should_detect = lambda _i, _tracked: False
+        rt.force_detect_hands = {0}
+        rt.tracker.track_frame = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("tracker failed"))
+        with self.assertRaises(RuntimeError):
+            process_frame(rt, 1, self.frame())
+        self.assertEqual(rt.force_detect_hands, set())
+        self.assertEqual(rt.frame_results[-1].diagnostics["forced_detection_hands"], [0])
+
+    def test_pre_detector_frame_validation_keeps_force_queued(self):
+        class CountingDetector:
+            calls = 0
+            def detect(self, _images):
+                self.calls += 1
+                return []
+        rt = self.runtime([{0: self.pose()}], {})
+        rt.detector = CountingDetector()
+        rt.calibration = self.Cal()
+        rt.coordinator.should_detect = lambda _i, _tracked: False
+        rt.force_detect_hands = {0}
+        bad = self.frame()
+        bad.left = np.zeros((799, 848), dtype=np.uint8)
+        with self.assertRaises(ValueError):
+            process_frame(rt, 1, bad)
+        self.assertEqual(rt.detector.calls, 0)
+        self.assertEqual(rt.force_detect_hands, {0})
+
     def test_pose_health_thresholds_and_each_view_trigger_forced_frame(self):
         cases = [
             (0.50, 150.0, False),
@@ -841,18 +892,17 @@ class ReplayMatrixTests(unittest.TestCase):
         before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                   dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                   dict(rt.previous_poses), dict(rt.projection_observations),
-                  set(rt.suspect_hands), set(rt.force_detect_hands),
-                  dict(rt.pose_health_reasons),
+                  set(rt.suspect_hands), dict(rt.pose_health_reasons),
                   list(rt.tracker.reset_calls))
         malformed = {0: type("D", (), {"corners": np.zeros((4, 2))})()}
         with patch.object(replay, "_associate_current_obbs", return_value={1: malformed}), \
                 self.assertRaises(ValueError):
             process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.force_detect_hands, set())
         after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                  dict(rt.previous_poses), dict(rt.projection_observations),
-                 set(rt.suspect_hands), set(rt.force_detect_hands),
-                 dict(rt.pose_health_reasons),
+                 set(rt.suspect_hands), dict(rt.pose_health_reasons),
                  list(rt.tracker.reset_calls))
         self.assertEqual(after, before)
 
@@ -878,18 +928,17 @@ class ReplayMatrixTests(unittest.TestCase):
         before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                   dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                   dict(rt.previous_poses), dict(rt.projection_observations),
-                  set(rt.suspect_hands), set(rt.force_detect_hands),
-                  dict(rt.pose_health_reasons),
+                  set(rt.suspect_hands), dict(rt.pose_health_reasons),
                   list(rt.tracker.reset_calls))
         rt.watchdog_fn = lambda _d, _o, _f: (False, "ok")
         with patch.object(replay, "_associate_current_obbs", return_value=associations), \
                 self.assertRaises(ValueError):
             process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.force_detect_hands, set())
         after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                  dict(rt.previous_poses), dict(rt.projection_observations),
-                 set(rt.suspect_hands), set(rt.force_detect_hands),
-                 dict(rt.pose_health_reasons),
+                 set(rt.suspect_hands), dict(rt.pose_health_reasons),
                  list(rt.tracker.reset_calls))
         self.assertEqual(after, before)
 
@@ -909,17 +958,16 @@ class ReplayMatrixTests(unittest.TestCase):
         before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                   dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                   dict(rt.previous_poses), dict(rt.projection_observations),
-                  set(rt.suspect_hands), set(rt.force_detect_hands),
-                  dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
+                  set(rt.suspect_hands), dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
         rt.pose_health_fn = lambda *_args: object()
         with self.assertRaises(ValueError):
             process_frame(rt, 0, self.frame())
         after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                  dict(rt.previous_poses), dict(rt.projection_observations),
-                 set(rt.suspect_hands), set(rt.force_detect_hands),
-                 dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
+                 set(rt.suspect_hands), dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
         self.assertEqual(after, before)
+        self.assertEqual(rt.force_detect_hands, set())
 
     def test_lost_hand_and_late_sibling_health_error_is_atomic(self):
         rt = self.runtime([{1: self.pose()}], {})
@@ -936,17 +984,16 @@ class ReplayMatrixTests(unittest.TestCase):
         before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                   dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                   dict(rt.previous_poses), dict(rt.projection_observations),
-                  set(rt.suspect_hands), set(rt.force_detect_hands),
-                  dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
+                  set(rt.suspect_hands), dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
         rt.pose_health_fn = lambda hand, *_args: (_ for _ in ()).throw(ValueError("late health error")) if hand == 1 else None
         with self.assertRaises(ValueError):
             process_frame(rt, 0, self.frame())
         after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                  dict(rt.previous_poses), dict(rt.projection_observations),
-                 set(rt.suspect_hands), set(rt.force_detect_hands),
-                 dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
+                 set(rt.suspect_hands), dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
         self.assertEqual(after, before)
+        self.assertEqual(rt.force_detect_hands, set())
 
     def test_nonfinite_projection_is_fully_atomic(self):
         class BadCam(self.Cam):
@@ -970,16 +1017,15 @@ class ReplayMatrixTests(unittest.TestCase):
         before = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                   dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                   dict(rt.previous_poses), dict(rt.projection_observations),
-                  set(rt.suspect_hands), set(rt.force_detect_hands),
-                  dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
+                  set(rt.suspect_hands), dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
         with self.assertRaises(ValueError):
             process_frame(rt, 0, self.frame())
         after = (dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                  dict(rt.coordinator.latest_reasons), set(rt.displayable_hands),
                  dict(rt.previous_poses), dict(rt.projection_observations),
-                 set(rt.suspect_hands), set(rt.force_detect_hands),
-                 dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
+                 set(rt.suspect_hands), dict(rt.pose_health_reasons), list(rt.tracker.reset_calls))
         self.assertEqual(after, before)
+        self.assertEqual(rt.force_detect_hands, set())
 
     def test_invalid_seed_quality_is_recoverable_and_schedules_next_detection(self):
         seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
