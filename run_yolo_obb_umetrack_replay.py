@@ -346,6 +346,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 raise ValueError("current OBB association returned invalid hand index")
             if not isinstance(association, Mapping) or set(association) != {0, 1}:
                 raise ValueError(f"hand {hand} stereo association must contain views 0 and 1")
+            for detection in association.values():
+                corners = np.asarray(getattr(detection, "corners", detection))
+                if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
+                    raise ValueError("current OBB association corners must be finite (4, 2)")
         # Reset only a suspect hand's temporal history, after all seed payloads
         # have been validated and immediately before the single tracker call.
         # Seed acceptance is deferred until the first stereo projection passes
@@ -383,6 +387,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     pose_health = _preflight_pose_health(runtime, previous, poses, projection_observations, stereo_frame)
     seed_candidates = dict(seeds)
     watchdog_cache = {}
+    suppressed_recovering: set[int] = set()
     if run_yolo:
         for hand in poses:
             if hand in seed_candidates:
@@ -506,6 +511,14 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 purge.add(int(hand))
         else:
             state = getattr(runtime.coordinator, "get_state", lambda _h: HandLifecycle.TRACKING)(int(hand))
+            if str(state).lower() in ("recovering", "handlifecycle.recovering"):
+                # A tracking-only frame must not resurrect stale output after
+                # this hand has already entered recovery.
+                suppressed_recovering.add(int(hand))
+                poses.pop(int(hand), None)
+                projection_observations.pop(int(hand), None)
+                runtime.displayable_hands.discard(int(hand))
+                continue
             if str(state).lower() in ("absent", "detecting", "handlifecycle.absent", "handlifecycle.detecting"):
                 runtime.coordinator.mark_tracked(int(hand))
             if int(hand) in runtime.displayable_hands:
@@ -550,6 +563,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 runtime.coordinator.mark_absent(int(hand))
     runtime.projection_observations = projection_observations
     runtime.previous_poses = poses
+    for hand in suppressed_recovering:
+        runtime.pose_health_reasons.pop(int(hand), None)
     if run_yolo:
         # These are frame-local outcomes.  In particular, an accepted hand has
         # already been removed from suspect_hands, so status construction must

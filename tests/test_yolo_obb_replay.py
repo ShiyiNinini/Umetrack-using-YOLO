@@ -1204,6 +1204,65 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertIn((0, False, "identity_mismatch"), observed)
         self.assertEqual(rt.tracker.reset_calls, [[0]])
 
+    def test_rejected_early_hand_stays_purged_on_tracking_only_stale_output(self):
+        from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose(), 1: self.pose()}]
+        rt = self.runtime(outputs, {0: seed})
+        rt.calibration = self.Cal()
+        rt.coordinator = YoloTrackingCoordinator(1, 1, 3)
+        rt.coordinator.states = {0: HandLifecycle.TRACKING, 1: HandLifecycle.TRACKING}
+        rt.suspect_hands = {0}
+        rt.displayable_hands = {1}
+        rt.coordinator.should_detect = lambda i, _tracked: i == 0
+        associations = {0: seed.detections, 1: seed.detections}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=associations), \
+                patch("run_yolo_obb_umetrack_replay.evaluate_watchdog", return_value=type("M", (), {"valid": False, "reason": "iou_below_threshold"})()):
+            process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
+        stale = process_frame(rt, 1, self.frame())
+        self.assertNotIn(0, stale.tracked_hands)
+        self.assertNotIn(0, rt.previous_poses)
+        self.assertNotIn(0, rt.projection_observations)
+        self.assertNotIn(0, rt.displayable_hands)
+        self.assertIn(1, rt.previous_poses)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+
+    def test_nonfinite_early_seed_detection_is_rejected_before_reset(self):
+        bad = np.full((4, 2), np.nan)
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: bad, 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = self.Cal(); rt.suspect_hands = {0}; rt.force_detect_hands = {0}
+        with self.assertRaisesRegex(ValueError, "finite"):
+            process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.tracker.reset_calls, [])
+        self.assertEqual(rt.suspect_hands, {0})
+
+    def test_malformed_current_association_value_allows_only_early_reset(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = self.Cal(); rt.coordinator.states = {0: "tracking", 1: "tracking"}; rt.suspect_hands = {0}; rt.force_detect_hands = {0}
+        malformed = {0: np.zeros((3, 2)), 1: np.zeros((4, 2))}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={0: malformed}), self.assertRaisesRegex(ValueError, "corners"):
+            process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.tracker.reset_calls, [])  # association is pre-track validated
+        self.assertEqual(rt.suspect_hands, {0})
+
+    def test_early_seed_projection_depth_error_allows_only_pretrack_reset(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        class FarCam(self.Cam):
+            def world_to_eye(self, points): return np.asarray(points, dtype=float) + np.array([0, 0, 2000.0])
+        class FarCal:
+            cameras = [self.Cam(), FarCam()]
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = FarCal(); rt.coordinator.states = {0: "tracking", 1: "tracking"}; rt.suspect_hands = {0}
+        associations = {0: seed.detections}
+        before = (dict(rt.coordinator.states), set(rt.displayable_hands), dict(rt.previous_poses), set(rt.suspect_hands), dict(rt.pose_health_reasons))
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=associations), self.assertRaisesRegex(ValueError, "depth consistency"):
+            process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+        self.assertEqual((dict(rt.coordinator.states), set(rt.displayable_hands), dict(rt.previous_poses), set(rt.suspect_hands), dict(rt.pose_health_reasons)), before)
+
     def test_main_writer_uses_actual_stereo_dimensions(self):
         import run_yolo_obb_umetrack_replay as replay
         class Capture:
