@@ -408,18 +408,25 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertEqual(rt.force_detect_hands, {0})
 
     def test_overlapping_association_is_irrelevant_on_healthy_tracking_frame(self):
-        rt = self.runtime([{0: self.pose()}] * 2, {})
-        rt.calibration = object()
-        rt.coordinator.should_detect = lambda _i, _tracked: False
-        rt.pose_health_fn = lambda *_args: PoseHealthMeasurement(
-            True, "ok", 0.0, 0.0, {0: 0.0, 1: 0.0})
-        process_frame(rt, 0, self.frame())
-        rt.previous_poses = {0: self.pose()}
-        rt.displayable_hands = {0}
-        # The health seam receives only pose/projection data, never OBB overlap.
-        process_frame(rt, 1, self.frame())
+        import run_yolo_obb_umetrack_replay as replay
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 2, {})
+        rt.calibration = self.Cal()
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        rt.watchdog_fn = lambda _d, _o, _f: (True, "ok")
+        corners = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
+        # Deliberately identical/overlapping stereo OBBs for both hands.
+        associations = {
+            hand: {0: corners.copy(), 1: corners.copy()} for hand in (0, 1)
+        }
+        with patch.object(replay, "_associate_current_obbs", return_value=associations) as associate:
+            first = process_frame(rt, 0, self.frame())
+            second = process_frame(rt, 1, self.frame())
+        self.assertGreaterEqual(associate.call_count, 2)
+        self.assertTrue(first.detection_ran)
+        self.assertTrue(second.detection_ran)
+        self.assertEqual(set(second.tracked_hands), {0, 1})
         self.assertEqual(rt.force_detect_hands, set())
-        self.assertFalse(rt.frame_results[-1].detection_ran)
+        self.assertEqual(rt.suspect_hands, set())
 
     def test_repeated_suspect_anomaly_does_not_hot_loop(self):
         rt = self.runtime([{0: self.pose()}] * 4, {})
