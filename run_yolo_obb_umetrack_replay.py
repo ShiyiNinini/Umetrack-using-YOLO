@@ -473,7 +473,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         runtime.displayable_hands.discard(hand)
         if hand not in runtime.suspect_hands:
             runtime.suspect_hands.add(hand)
-            if not run_yolo:
+            if not run_yolo or measurement.reason == "tracker_output_missing":
                 runtime.force_detect_hands.add(hand)
 
     for hand in purge:

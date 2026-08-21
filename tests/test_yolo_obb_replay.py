@@ -344,12 +344,83 @@ class ReplayMatrixTests(unittest.TestCase):
         json.dumps(anomaly.to_jsonable(), allow_nan=False)
         self.assertEqual(rt.suspect_hands, {0})
 
+    def test_two_hand_cadence_remains_zero_thirty_sixty(self):
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 61, {})
+        rt.calibration = object()
+        rt.coordinator.should_detect = lambda i, tracked: i % 30 == 0
+        rt.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt.displayable_hands = {0, 1}
+        detected = []
+        for index in range(61):
+            result = process_frame(rt, index, self.frame())
+            if result.detection_ran:
+                detected.append(index)
+            # Keep both fake hands displayed so the cadence assertion exercises
+            # the two-hand coordinator branch rather than hand-loss recovery.
+            rt.displayable_hands = {0, 1}
+        self.assertEqual(detected, [0, 30, 60])
+
     def test_only_lost_hand_reset(self):
         outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]
         rt = self.runtime(outputs, {})
         rt.calibration = object()
         process_frame(rt, 0, self.frame()); process_frame(rt, 1, self.frame())
         self.assertEqual(rt.tracker.reset_calls, [[1]])
+
+    def test_missing_tracker_hand_on_scheduled_frame_forces_next_frame(self):
+        outputs = [{0: self.pose(), 1: self.pose()}, {1: self.pose()}]
+        rt = self.runtime(outputs, {})
+        rt.calibration = object()
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        process_frame(rt, 0, self.frame())
+        process_frame(rt, 1, self.frame())
+        self.assertEqual(rt.suspect_hands, {0})
+        self.assertEqual(rt.force_detect_hands, {0})
+
+    def test_pose_health_thresholds_and_each_view_trigger_forced_frame(self):
+        cases = [
+            (0.50, 150.0, False),
+            (0.51, 1.0, True),
+            (0.0, 151.0, True),
+        ]
+        for outside, jump, forced in cases:
+            with self.subTest(outside=outside, jump=jump):
+                rt = self.runtime([{0: self.pose()}] * 2, {})
+                rt.calibration = self.Cal()
+                rt.coordinator.should_detect = lambda _i, _tracked: False
+                valid = outside <= 0.50 and jump <= 150.0
+                rt.pose_health_fn = lambda _h, *_args, valid=valid, outside=outside, jump=jump: PoseHealthMeasurement(
+                    valid, "ok" if valid else ("outside_ratio_above_threshold" if outside > .5 else "wrist_jump_above_threshold"),
+                    outside, jump, {0: outside, 1: 0.0})
+                process_frame(rt, 0, self.frame())
+                process_frame(rt, 1, self.frame())
+                self.assertEqual(bool(rt.force_detect_hands), forced)
+
+    def test_repeated_suspect_anomaly_does_not_hot_loop(self):
+        rt = self.runtime([{0: self.pose()}] * 4, {})
+        rt.calibration = self.Cal()
+        rt.coordinator.should_detect = lambda _i, _tracked: False
+        rt.pose_health_fn = lambda *_args: PoseHealthMeasurement(False, "wrist_jump_above_threshold", 0.0, 151.0, {0: 0.0, 1: 0.0})
+        process_frame(rt, 0, self.frame())
+        first = process_frame(rt, 1, self.frame())
+        self.assertTrue(rt.force_detect_hands)
+        forced = process_frame(rt, 2, self.frame())
+        self.assertTrue(forced.detection_ran)
+        self.assertEqual(rt.force_detect_hands, set())
+        process_frame(rt, 3, self.frame())
+        self.assertEqual(rt.force_detect_hands, set())
+
+    def test_missing_hand_anomaly_does_not_reset_or_hide_sibling(self):
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}, {1: self.pose()}], {})
+        rt.calibration = object()
+        rt.coordinator.should_detect = lambda _i, _tracked: False
+        process_frame(rt, 0, self.frame())
+        rt.displayable_hands = {0, 1}
+        process_frame(rt, 1, self.frame())
+        self.assertEqual(rt.suspect_hands, {0})
+        self.assertIn(1, rt.previous_poses)
+        self.assertIn(1, rt.displayable_hands)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
 
     def test_successful_lost_hand_marks_absent_and_resets_once(self):
         outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]
@@ -627,11 +698,15 @@ class ReplayMatrixTests(unittest.TestCase):
         with patch.object(replay, "_associate_current_obbs", return_value=associations):
             first = process_frame(rt, 0, self.frame())
             invalid = process_frame(rt, 1, self.frame())
+            rt.suspect_hands = {0}
+            rt.force_detect_hands = {0}
             restored = process_frame(rt, 2, self.frame())
         self.assertEqual(set(first.associated_obbs), {0})
         self.assertNotIn(0, invalid.tracked_hands)
         self.assertEqual(invalid.associated_obbs, {})
         self.assertIn(0, restored.tracked_hands)
+        self.assertNotIn(0, rt.suspect_hands)
+        self.assertNotIn(0, rt.force_detect_hands)
         self.assertEqual(set(restored.associated_obbs), {0})
         self.assertEqual(set(restored.associated_obbs[0]), {0, 1})
 
