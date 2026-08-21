@@ -296,6 +296,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     raise ValueError(f"calibration {attr} {expected} does not match frame {actual}")
     input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
     previous = dict(runtime.previous_poses)
+    suspect_at_frame_start = set(runtime.suspect_hands)
     tracked_ids = sorted(set(previous) & set(runtime.displayable_hands))
     forced_detection_hands = set(runtime.force_detect_hands)
     if any(hand not in (0, 1) for hand in forced_detection_hands):
@@ -399,6 +400,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 watchdog_cache[int(hand)] = (valid, reason)
     seed_decisions: dict[int, dict[str, Any]] = {}
     rejected_seeds: set[int] = set()
+    if run_yolo:
+        early_status = {int(hand): "unavailable" for hand in sorted(suspect_at_frame_start)}
     if seed_candidates:
         missing = set(seed_candidates) - set(projection_observations)
         if missing:
@@ -432,6 +435,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             else:
                 seed_decisions[int(hand)] = {"valid": True, "reason": "ok"}
         seeds = {hand: value for hand, value in seed_candidates.items() if hand not in rejected_seeds}
+        early_status.update({
+            int(hand): "rejected" if hand in rejected_seeds else "accepted"
+            for hand in sorted(early_attempts)
+        })
         for hand in seeds:
             if hasattr(runtime.coordinator, "observe"):
                 runtime.coordinator.observe(int(hand), True, "ok")
@@ -492,6 +499,11 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 ) or set()
             if int(hand) in newly_recovering:
                 purge.add(int(hand))
+            elif not valid and str(getattr(runtime.coordinator, "get_state", lambda _h: "")(int(hand))).lower() \
+                    in ("recovering", "handlifecycle.recovering"):
+                # Once recovery has started, stale tracker output must not
+                # repopulate the internal pose on later detector frames.
+                purge.add(int(hand))
         else:
             state = getattr(runtime.coordinator, "get_state", lambda _h: HandLifecycle.TRACKING)(int(hand))
             if str(state).lower() in ("absent", "detecting", "handlifecycle.absent", "handlifecycle.detecting"):
@@ -527,7 +539,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         projection_observations.pop(hand, None)
         runtime.projection_observations.pop(hand, None)
         if hasattr(runtime.tracker, "reset_history"):
-            if hand not in early_reset_hands:
+            if hand not in early_reset_hands and hand in previous:
                 runtime.tracker.reset_history([hand])
     if lost:
         if hasattr(runtime.tracker, "reset_history"):
@@ -539,15 +551,17 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     runtime.projection_observations = projection_observations
     runtime.previous_poses = poses
     if run_yolo:
-        for hand in sorted(runtime.suspect_hands):
-            if hand in early_attempts:
-                early_status[hand] = "accepted" if hand in seeds and hand not in rejected_seeds else "rejected"
-            elif hand not in seeds:
-                # Tracking output alone is only an internal grace pose while a
-                # suspect waits for its scheduled detector verification.
-                runtime.displayable_hands.discard(hand)
-                early_status[hand] = "unavailable"
-        runtime.early_seed_status = early_status
+        # These are frame-local outcomes.  In particular, an accepted hand has
+        # already been removed from suspect_hands, so status construction must
+        # use the frame-start snapshot rather than the mutated runtime set.
+        for hand in sorted(early_attempts - rejected_seeds):
+            runtime.pose_health_reasons.pop(int(hand), None)
+        for hand in sorted(suspect_at_frame_start - early_attempts):
+            # Tracking output alone is only an internal grace pose while a
+            # suspect waits for its scheduled detector verification.
+            if decisions.get(int(hand), {}).get("valid") is not True:
+                runtime.displayable_hands.discard(int(hand))
+    runtime.early_seed_status = dict(early_status) if run_yolo else {}
     display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
     display_seeds = {h: seed for h, seed in seeds.items() if h in runtime.displayable_hands}
     associated_obbs = {h: value for h, value in current_obbs.items() if h in runtime.displayable_hands}

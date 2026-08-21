@@ -1101,6 +1101,8 @@ class ReplayMatrixTests(unittest.TestCase):
         rt = self.runtime([{0: self.pose(), 1: self.pose()}], {0: seed})
         rt.coordinator.states = {0: "tracking", 1: "tracking"}
         rt.suspect_hands = {0}
+        rt.force_detect_hands = {0}
+        rt.pose_health_reasons = {0: "wrist_jump_above_threshold"}
         rt.displayable_hands = {1}
         rt.coordinator.should_detect = lambda _i, _tracked: True
         associations = {0: seed.detections, 1: seed.detections}
@@ -1114,6 +1116,8 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertIn((0, True, "ok"), observed)
         self.assertEqual(sum(hand == 0 for hand, _valid, _reason in observed), 1)
         self.assertEqual(rt.early_seed_status, {0: "accepted"})
+        self.assertNotIn(0, rt.pose_health_reasons)
+        self.assertEqual(result.to_jsonable()["diagnostics"]["early_seed_status"], {"0": "accepted"})
 
     def test_bootstrap_previous_excludes_only_suspect_and_keeps_sibling(self):
         seed = type("S", (), {
@@ -1132,6 +1136,73 @@ class ReplayMatrixTests(unittest.TestCase):
         rt.suspect_hands = {1}
         process_frame(rt, 1, self.frame())
         self.assertEqual(set(seen[1]), {0})
+
+    def test_unavailable_suspect_seed_stays_hidden_then_reaches_three_strikes(self):
+        from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+        outputs = [{0: self.pose(), 1: self.pose()} for _ in range(4)]
+        rt = self.runtime(outputs, {})
+        rt.calibration = self.Cal()
+        rt.coordinator = YoloTrackingCoordinator(search_interval=1, verify_interval=1, max_anomalies=3)
+        rt.coordinator.states = {0: HandLifecycle.TRACKING, 1: HandLifecycle.TRACKING}
+        rt.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt.displayable_hands = {1}
+        rt.suspect_hands = {0}
+        rt.force_detect_hands = {0}
+        corners = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
+        associations = {1: {0: corners, 1: corners}}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=associations):
+            results = [process_frame(rt, 0, self.frame())]
+            self.assertIn(0, rt.previous_poses)  # grace pose before strike three
+            results.extend(process_frame(rt, i, self.frame()) for i in range(1, 4))
+        self.assertEqual(results[0].diagnostics["early_seed_status"], {"0": "unavailable"})
+        self.assertNotIn(0, results[0].tracked_hands)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+        self.assertNotIn(0, rt.previous_poses)
+        self.assertIn(1, rt.previous_poses)
+        self.assertIn(1, rt.displayable_hands)
+        self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
+
+    def test_malformed_early_seed_rejects_before_history_reset(self):
+        seed = type("S", (), {"crop_cameras": {0: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = self.Cal()
+        rt.suspect_hands = {0}
+        rt.force_detect_hands = {0}
+        with self.assertRaisesRegex(ValueError, "both views"):
+            process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.tracker.reset_calls, [])
+        self.assertEqual(rt.suspect_hands, {0})
+        self.assertEqual(rt.force_detect_hands, set())  # scheduler token consumed
+
+    def test_early_seed_missing_tracker_pose_allows_only_one_reset(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{}], {0: seed})
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.suspect_hands = {0}
+        rt.force_detect_hands = {0}
+        associations = {0: seed.detections}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=associations), self.assertRaisesRegex(ValueError, "missing projection"):
+            process_frame(rt, 0, self.frame())
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
+        self.assertEqual(rt.suspect_hands, {0})
+
+    def test_early_seed_cannot_steal_sibling_obb_owner(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        sibling = {0: np.ones((4, 2)), 1: np.ones((4, 2))}
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], {0: seed})
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.suspect_hands = {0}
+        rt.displayable_hands = {1}
+        observed = []
+        rt.coordinator.observe = lambda h, valid, reason: observed.append((h, valid, reason)) or set()
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={0: sibling, 1: sibling}):
+            result = process_frame(rt, 0, self.frame())
+        self.assertNotIn(0, result.tracked_hands)
+        self.assertIn(1, result.tracked_hands)
+        self.assertIn((0, False, "identity_mismatch"), observed)
+        self.assertEqual(rt.tracker.reset_calls, [[0]])
 
     def test_main_writer_uses_actual_stereo_dimensions(self):
         import run_yolo_obb_umetrack_replay as replay
