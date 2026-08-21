@@ -406,10 +406,6 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     runtime.tracker.reset_history([int(hand)])
                 if hasattr(runtime.coordinator, "mark_recovering"):
                     runtime.coordinator.mark_recovering(int(hand))
-    # All fallible detector/association/watchdog/health checks have completed.
-    # Consume only the snapshot that actually caused this detector attempt.
-    if run_yolo:
-        runtime.force_detect_hands.difference_update(forced_detection_hands)
     for hand, measurement in pose_health.items():
         runtime.pose_health_reasons[int(hand)] = measurement.reason
     decisions: dict[int, dict[str, Any]] = dict(seed_decisions)
