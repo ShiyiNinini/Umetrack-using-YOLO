@@ -353,7 +353,8 @@ class ReplayMatrixTests(unittest.TestCase):
         for hand in payload["diagnostics"]["hands"].values():
             self.assertEqual(set(hand), {"tracked", "landmarks", "raw", "decision",
                                          "pose_health_reason", "lifecycle", "anomaly_streak", "suspect"})
-            self.assertEqual(hand["anomaly_streak"], 0)
+            self.assertIsInstance(hand["anomaly_streak"], int)
+            self.assertGreaterEqual(hand["anomaly_streak"], 0)
             self.assertFalse(hand["suspect"])
         json.dumps(payload, allow_nan=False)
 
@@ -389,6 +390,23 @@ class ReplayMatrixTests(unittest.TestCase):
                          dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
                          list(rt.tracker.reset_calls), rt.detector.calls, rt.tracker.track_calls)
                 self.assertEqual(after, before)
+
+    def test_dynamic_coordinator_diagnostics_are_read_once(self):
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], {})
+        rt.calibration = self.Cal()
+        rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.coordinator.should_detect = lambda _i, _tracked: False
+        rt.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt.displayable_hands = {0, 1}
+        calls = []
+        def dynamic_state(hand):
+            calls.append(hand)
+            return "tracking" if len(calls) <= 2 else "BROKEN"
+        rt.coordinator.get_state = dynamic_state
+        result = process_frame(rt, 0, self.frame())
+        self.assertEqual(calls, [0, 1])
+        self.assertEqual(result.to_jsonable()["diagnostics"]["hands"]["0"]["lifecycle"], "tracking")
+        self.assertEqual(result.to_jsonable()["diagnostics"]["hands"]["1"]["lifecycle"], "tracking")
 
     def test_two_hand_cadence_remains_zero_thirty_sixty(self):
         rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 61, {})

@@ -165,16 +165,17 @@ def _diagnostic_streak(coordinator: Any, hand: int) -> int:
     return value
 
 
-def _preflight_coordinator_diagnostics(coordinator: Any) -> None:
+def _preflight_coordinator_diagnostics(coordinator: Any) -> dict[int, dict[str, Any]]:
     """Validate coordinator public diagnostics before any frame mutation."""
-    for hand in (0, 1):
-        _diagnostic_lifecycle(coordinator, hand)
-        _diagnostic_streak(coordinator, hand)
+    return {hand: {"lifecycle": _diagnostic_lifecycle(coordinator, hand),
+                   "anomaly_streak": _diagnostic_streak(coordinator, hand)}
+            for hand in (0, 1)}
 
 
 def _public_hand_diagnostics(runtime: "ReplayRuntime", display_poses: Mapping[int, Any],
                              decisions: Mapping[int, Any], pose_health: Mapping[int, Any],
-                             early_status: Mapping[int, str]) -> dict[str, Any]:
+                             early_status: Mapping[int, str],
+                             diagnostic_state: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
     """Construct the stable two-hand public diagnostic schema."""
     hands: dict[str, Any] = {}
     for hand in (0, 1):
@@ -192,8 +193,8 @@ def _public_hand_diagnostics(runtime: "ReplayRuntime", display_poses: Mapping[in
                     if displayable else None),
             "decision": decisions.get(hand),
             "pose_health_reason": health,
-            "lifecycle": _diagnostic_lifecycle(runtime.coordinator, hand),
-            "anomaly_streak": _diagnostic_streak(runtime.coordinator, hand),
+            "lifecycle": diagnostic_state[hand]["lifecycle"],
+            "anomaly_streak": diagnostic_state[hand]["anomaly_streak"],
             "suspect": bool(hand in runtime.suspect_hands),
         }
         hands[str(hand)] = item
@@ -409,7 +410,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     # Coordinator diagnostics are an externally visible strictness boundary.
     # Reject malformed static payloads before detector/tracker/coordinator state
     # transitions so a failed frame remains fully atomic.
-    _preflight_coordinator_diagnostics(runtime.coordinator)
+    diagnostic_state = _preflight_coordinator_diagnostics(runtime.coordinator)
     previous = dict(runtime.previous_poses)
     suspect_at_frame_start = {_hand_id(hand, name="suspect_hands hand index")
                               for hand in runtime.suspect_hands}
@@ -437,8 +438,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             raise ValueError("bootstrap seeds must be a mapping")
         bootstrap_failures = _jsonable(getattr(runtime.bootstrap, "last_failures", {}))
         allowed = {h for h in runtime.coordinator.seedable_hands()
-                   if str(getattr(runtime.coordinator, "get_state", lambda x: "absent")(h)).lower()
-                   in ("absent", "recovering", "handlifecycle.absent", "handlifecycle.recovering")}
+                   if diagnostic_state[_hand_id(h, name="seedable hand index")]["lifecycle"]
+                   in ("absent", "recovering")}
         lifecycle_allowed = {_hand_id(hand, name="seedable hand index") for hand in allowed}
         allowed = lifecycle_allowed | suspect_at_frame_start
         seeds = {}
@@ -493,8 +494,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                           "early_seed_status": {str(h): status for h, status in early_status.items()},
                           "hands": {str(h): {"tracked": False, "landmarks": None, "raw": None,
                                               "decision": None, "pose_health_reason": "not_evaluated",
-                                              "lifecycle": _diagnostic_lifecycle(runtime.coordinator, h),
-                                              "anomaly_streak": _diagnostic_streak(runtime.coordinator, h),
+                                              "lifecycle": diagnostic_state[h]["lifecycle"],
+                                              "anomaly_streak": diagnostic_state[h]["anomaly_streak"],
                                               "suspect": bool(h in runtime.suspect_hands)} for h in (0, 1)}}, str(exc))
         runtime.frame_results.append(fr)
         raise
@@ -575,6 +576,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             if hasattr(runtime.coordinator, "observe"):
                 runtime.coordinator.observe(int(hand), True, "ok")
             runtime.coordinator.accept_seed(hand)
+            diagnostic_state[int(hand)] = {"lifecycle": "tracking", "anomaly_streak": 0}
             runtime.displayable_hands.add(int(hand))
         if rejected_seeds:
             for hand in rejected_seeds:
@@ -589,6 +591,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                         runtime.tracker.reset_history([int(hand)])
                 if hasattr(runtime.coordinator, "mark_recovering"):
                     runtime.coordinator.mark_recovering(int(hand))
+                diagnostic_state[int(hand)] = {"lifecycle": "recovering", "anomaly_streak": 0}
     for hand, measurement in pose_health.items():
         runtime.pose_health_reasons[int(hand)] = measurement.reason
     decisions: dict[int, dict[str, Any]] = dict(seed_decisions)
@@ -630,15 +633,24 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     int(hand), valid, "ok" if valid else reason
                 ) or set()
             if int(hand) in newly_recovering:
+                diagnostic_state[int(hand)] = {
+                    "lifecycle": "recovering",
+                    "anomaly_streak": diagnostic_state[int(hand)]["anomaly_streak"] + 1,
+                }
                 purge.add(int(hand))
-            elif not valid and str(getattr(runtime.coordinator, "get_state", lambda _h: "")(int(hand))).lower() \
-                    in ("recovering", "handlifecycle.recovering"):
+            elif not valid:
+                diagnostic_state[int(hand)]["anomaly_streak"] += 1
+                if diagnostic_state[int(hand)]["anomaly_streak"] >= int(getattr(runtime.coordinator, "max_anomalies", 10**9)):
+                    diagnostic_state[int(hand)]["lifecycle"] = "recovering"
+                if diagnostic_state[int(hand)]["lifecycle"] == "recovering":
                 # Once recovery has started, stale tracker output must not
                 # repopulate the internal pose on later detector frames.
-                purge.add(int(hand))
+                    purge.add(int(hand))
+            elif valid:
+                diagnostic_state[int(hand)] = {"lifecycle": "tracking", "anomaly_streak": 0}
         else:
-            state = getattr(runtime.coordinator, "get_state", lambda _h: HandLifecycle.TRACKING)(int(hand))
-            if str(state).lower() in ("recovering", "handlifecycle.recovering"):
+            state = diagnostic_state[int(hand)]["lifecycle"]
+            if state == "recovering":
                 # A tracking-only frame must not resurrect stale output after
                 # this hand has already entered recovery.
                 suppressed_recovering.add(int(hand))
@@ -646,8 +658,9 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 projection_observations.pop(int(hand), None)
                 runtime.displayable_hands.discard(int(hand))
                 continue
-            if str(state).lower() in ("absent", "detecting", "handlifecycle.absent", "handlifecycle.detecting"):
+            if state in ("absent", "detecting"):
                 runtime.coordinator.mark_tracked(int(hand))
+                diagnostic_state[int(hand)] = {"lifecycle": "tracking", "anomaly_streak": 0}
             if int(hand) in runtime.displayable_hands:
                 continue
             # A pose hidden on a detector frame must not reappear merely
@@ -688,6 +701,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             runtime.displayable_hands.discard(int(hand))
             if hasattr(runtime.coordinator, "mark_absent"):
                 runtime.coordinator.mark_absent(int(hand))
+            diagnostic_state[int(hand)] = {"lifecycle": "absent", "anomaly_streak": 0}
     runtime.projection_observations = projection_observations
     runtime.previous_poses = poses
     for hand in suppressed_recovering:
@@ -707,7 +721,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
     display_seeds = {h: seed for h, seed in seeds.items() if h in runtime.displayable_hands}
     associated_obbs = {h: value for h, value in current_obbs.items() if h in runtime.displayable_hands}
-    hands = _public_hand_diagnostics(runtime, display_poses, decisions, pose_health, early_status)
+    hands = _public_hand_diagnostics(runtime, display_poses, decisions, pose_health, early_status, diagnostic_state)
     fr = FrameResult(frame_index, run_yolo, display_poses, display_seeds, detections,
                      {"bootstrap_failures": bootstrap_failures,
                       "forced_detection_hands": sorted(forced_detection_hands),
