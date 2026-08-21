@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Any, Mapping, Sequence
 from types import MappingProxyType
 
@@ -177,6 +177,95 @@ class WatchdogMeasurement:
 
     def to_json(self) -> dict[str, Any]:
         return self.to_jsonable()
+
+
+@dataclass(frozen=True)
+class PoseHealthMeasurement:
+    valid: bool
+    reason: str
+    maximum_outside_ratio: float
+    wrist_jump_mm: float | None
+    per_view_outside_ratio: Mapping[Any, float]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.valid, bool) or not isinstance(self.reason, str):
+            raise ValueError("valid and reason have invalid types")
+        if self.valid and self.reason != "ok":
+            raise ValueError("valid measurements must have reason 'ok'")
+        if not self.valid and (not self.reason or self.reason == "ok"):
+            raise ValueError("invalid measurements require a non-empty reason other than 'ok'")
+        ratios = self.per_view_outside_ratio
+        if not isinstance(ratios, Mapping) or any(not _view_key_valid(k) for k in ratios):
+            raise ValueError("per_view_outside_ratio must use exact view keys 0 and 1")
+        copied = {int(k): value for k, value in ratios.items()}
+        if set(copied) != {0, 1}:
+            raise ValueError("per_view_outside_ratio must use exact view keys 0 and 1")
+        for value in copied.values():
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError("per_view_outside_ratio values must be finite in [0, 1]")
+        copied = {key: float(value) for key, value in copied.items()}
+        maximum = self.maximum_outside_ratio
+        if isinstance(maximum, bool) or not isinstance(maximum, Real) or not math.isfinite(maximum) or not 0 <= maximum <= 1:
+            raise ValueError("maximum_outside_ratio must be finite in [0, 1]")
+        if float(maximum) != max(copied.values()):
+            raise ValueError("maximum_outside_ratio must equal the maximum per-view ratio")
+        jump = self.wrist_jump_mm
+        if jump is not None:
+            if isinstance(jump, bool) or not isinstance(jump, Real) or not math.isfinite(jump) or jump < 0:
+                raise ValueError("wrist_jump_mm must be finite and nonnegative")
+            object.__setattr__(self, "wrist_jump_mm", float(jump))
+        object.__setattr__(self, "maximum_outside_ratio", float(maximum))
+        object.__setattr__(self, "per_view_outside_ratio", MappingProxyType(copied))
+
+    def to_jsonable(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "reason": self.reason,
+            "maximum_outside_ratio": float(self.maximum_outside_ratio),
+            "wrist_jump_mm": self.wrist_jump_mm,
+            "per_view_outside_ratio": dict(self.per_view_outside_ratio),
+        }
+
+
+def evaluate_pose_health(projected_points_by_view: Mapping[Any, Any], *, image_size: Mapping[Any, Any],
+                         previous_wrist_mm: Any = None, current_wrist_mm: Any = None,
+                         outside_ratio_threshold: float = .50,
+                         wrist_jump_threshold_mm: float = 150.0) -> PoseHealthMeasurement:
+    if not isinstance(projected_points_by_view, Mapping) or set(projected_points_by_view) != {0, 1} \
+            or any(not _view_key_valid(key) for key in projected_points_by_view):
+        raise ValueError("projected_points_by_view must use exact view keys 0 and 1")
+    if not isinstance(image_size, Mapping) or set(image_size) != {0, 1} \
+            or any(not _view_key_valid(key) for key in image_size):
+        raise ValueError("image_size must use exact view keys 0 and 1")
+    for name, threshold, upper in (("outside_ratio_threshold", outside_ratio_threshold, 1),
+                                   ("wrist_jump_threshold_mm", wrist_jump_threshold_mm, None)):
+        if isinstance(threshold, bool) or not isinstance(threshold, Real) or not math.isfinite(threshold) \
+                or threshold < 0 or (upper is not None and threshold > upper):
+            raise ValueError(f"{name} must be finite and sensible")
+    if (previous_wrist_mm is None) != (current_wrist_mm is None):
+        raise ValueError("previous_wrist_mm and current_wrist_mm must both be supplied or omitted")
+    ratios = {}
+    for view in (0, 1):
+        size = _array(image_size[view], ndim=1, name=f"image_size[{view}]")
+        if size.shape != (2,) or np.any(size <= 0):
+            raise ValueError(f"image_size[{view}] must be positive width,height")
+        observation = projected_points_by_view[view]
+        visible = None
+        if isinstance(observation, Mapping):
+            visible = observation.get("visible")
+            observation = observation.get("points", observation.get("projected"))
+            if observation is None:
+                raise ValueError(f"projected_points_by_view[{view}] missing points")
+        ratios[view] = projection_outside_ratio(observation, size, visible)
+    jump = None if previous_wrist_mm is None else wrist_jump(previous_wrist_mm, current_wrist_mm)
+    maximum = max(ratios.values())
+    if maximum > outside_ratio_threshold:
+        reason = "outside_ratio_above_threshold"
+    elif jump is not None and jump > wrist_jump_threshold_mm:
+        reason = "wrist_jump_above_threshold"
+    else:
+        reason = "ok"
+    return PoseHealthMeasurement(reason == "ok", reason, maximum, jump, ratios)
 
 
 def evaluate_watchdog(projected_points_by_view: Mapping[Any, Any], yolo_obbs_by_view: Mapping[Any, Any],

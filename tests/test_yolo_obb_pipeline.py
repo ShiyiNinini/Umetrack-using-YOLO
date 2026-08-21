@@ -9,9 +9,9 @@ import numpy as np
 import lib.realtime.geometry as stereo_geometry
 import lib.realtime.obb_crop as obb_crop
 from lib.realtime.yolo_state import (
-    HandLifecycle, WatchdogMeasurement, YoloTrackingCoordinator, axis_aligned_bbox,
+    HandLifecycle, PoseHealthMeasurement, WatchdogMeasurement, YoloTrackingCoordinator, axis_aligned_bbox,
     bbox_iou, evaluate_watchdog, normalized_center_distance,
-    projection_outside_ratio, wrist_jump,
+    evaluate_pose_health, projection_outside_ratio, wrist_jump,
 )
 from lib.realtime.yolo_obb import (
     EXPECTED_NAMES,
@@ -274,6 +274,8 @@ class YoloObbPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError): axis_aligned_bbox([[1, 2, 3]])
         with self.assertRaises(ValueError): bbox_iou((2, 2, 1, 1), (0, 0, 1, 1))
         with self.assertRaises(ValueError): evaluate_watchdog({0: [[0, 0]]}, {0: (0, 0, 1, 1)})
+
+
     def _source_camera(self):
         transform = np.eye(4, dtype=np.float64)
         transform[:3, 3] = (17.0, -4.0, 9.0)
@@ -1428,6 +1430,58 @@ class YoloStereoBootstrapTests(unittest.TestCase):
         )
         self.assertEqual(tracker.cal_count, 1)
 
+class PoseHealthTests(unittest.TestCase):
+    def _points(self, outside=False):
+        if outside:
+            return np.array([[-1., 1.], [-1., 2.], [-1., 3.], [1., 2.]])
+        return np.array([[1., 1.], [2., 1.], [2., 2.], [1., 2.]])
+
+    def test_healthy_measurement_is_immutable_and_strictly_jsonable(self):
+        ratios = {0: 0.25, 1: 0.5}
+        measurement = PoseHealthMeasurement(True, "ok", 0.5, 3, ratios)
+        ratios[0] = 1.0
+        self.assertEqual(measurement.per_view_outside_ratio[0], 0.25)
+        self.assertEqual(measurement.to_jsonable(), {"valid": True, "reason": "ok", "maximum_outside_ratio": 0.5, "wrist_jump_mm": 3.0, "per_view_outside_ratio": {0: 0.25, 1: 0.5}})
+        payload = measurement.to_jsonable()
+        payload["per_view_outside_ratio"][0] = 0.0
+        self.assertEqual(measurement.per_view_outside_ratio[0], 0.25)
+        with self.assertRaises((AttributeError, TypeError)):
+            measurement.valid = False
+
+    def test_evaluator_flags_either_view_above_half_and_boundary_is_healthy(self):
+        healthy = evaluate_pose_health({0: self._points(), 1: self._points()}, image_size={0: (4, 4), 1: (4, 4)})
+        self.assertTrue(healthy.valid)
+        boundary = evaluate_pose_health({0: np.array([[-1., 1.], [1., 1.]]), 1: self._points()}, image_size={0: (4, 4), 1: (4, 4)})
+        self.assertTrue(boundary.valid)
+        for view in (0, 1):
+            points = {0: self._points(), 1: self._points()}
+            points[view] = self._points(outside=True)
+            self.assertEqual(evaluate_pose_health(points, image_size={0: (4, 4), 1: (4, 4)}).reason, "outside_ratio_above_threshold")
+
+    def test_wrist_jump_boundary_and_priority(self):
+        points = {0: self._points(), 1: self._points()}
+        sizes = {0: (4, 4), 1: (4, 4)}
+        self.assertTrue(evaluate_pose_health(points, image_size=sizes, previous_wrist_mm=(0, 0, 0), current_wrist_mm=(150, 0, 0)).valid)
+        self.assertEqual(evaluate_pose_health(points, image_size=sizes, previous_wrist_mm=(0, 0, 0), current_wrist_mm=(151, 0, 0)).reason, "wrist_jump_above_threshold")
+
+    def test_pose_health_rejects_malformed_nonfinite_and_non_strict_inputs(self):
+        points = {0: self._points(), 1: self._points()}
+        sizes = {0: (4, 4), 1: (4, 4)}
+        for bad_points in ({0: points[0]}, {True: points[0], 1: points[1]}, {0.0: points[0], 1: points[1]}, {0: np.array([[np.nan, 1.]]), 1: points[1]}, {0: {"bad": points[0]}, 1: points[1]}):
+            with self.assertRaises(ValueError): evaluate_pose_health(bad_points, image_size=sizes)
+        for bad_sizes in ({0: (4, 4)}, {0: (4, 4), 1: (0, 4)}, {0: (4, 4), 1: (np.inf, 4)}, {True: (4, 4), 1: (4, 4)}):
+            with self.assertRaises(ValueError): evaluate_pose_health(points, image_size=bad_sizes)
+        for kwargs in ({"outside_ratio_threshold": True}, {"outside_ratio_threshold": np.nan}, {"outside_ratio_threshold": 1.1}, {"wrist_jump_threshold_mm": -1}, {"previous_wrist_mm": (0, 0, 0)}, {"current_wrist_mm": (0, 0, 0)}):
+            with self.assertRaises(ValueError): evaluate_pose_health(points, image_size=sizes, **kwargs)
+        for kwargs in ({"valid": True, "reason": "bad"}, {"valid": False, "reason": ""}, {"valid": False, "reason": "ok"}, {"maximum_outside_ratio": 0.4}, {"per_view_outside_ratio": {0: 0.0, 1: 0.0, 2: 0.0}}, {"per_view_outside_ratio": {0: True, 1: 0.0}}):
+            values = dict(valid=False, reason="bad", maximum_outside_ratio=0.0, wrist_jump_mm=None, per_view_outside_ratio={0: 0.0, 1: 0.0})
+            values.update(kwargs)
+            with self.assertRaises(ValueError): PoseHealthMeasurement(**values)
+
+    def test_pose_health_does_not_change_stable_two_hand_coordinator_cadence(self):
+        c = YoloTrackingCoordinator()
+        c.mark_tracked(0); c.mark_tracked(1)
+        self.assertEqual([i for i in range(61) if c.should_detect(i, (0, 1))], [0, 30, 60])
 
 if __name__ == "__main__":
     unittest.main()
