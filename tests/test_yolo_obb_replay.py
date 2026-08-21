@@ -3,6 +3,7 @@ import tempfile
 import unittest
 import sys
 import types
+import json
 from unittest.mock import patch
 
 import cv2
@@ -10,6 +11,7 @@ import numpy as np
 
 from lib.realtime.capture import StereoVideoCapture
 from run_yolo_obb_umetrack_replay import ReplayRuntime, FrameResult, build_parser, process_frame, _build_projection_observations, _validate_seed_payload, _validate_tracking
+from lib.realtime.yolo_state import PoseHealthMeasurement
 
 
 class FakeVideoCapture:
@@ -322,6 +324,25 @@ class ReplayMatrixTests(unittest.TestCase):
             rt.coordinator.should_detect = lambda i, tracked: i == 1
             process_frame(rt, 0, self.frame()); process_frame(rt, 1, self.frame())
             self.assertEqual(rt.tracker.track_calls, 2)
+
+    def test_pose_health_forces_one_next_frame_and_preserves_json_diagnostics(self):
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 4, {})
+        rt.calibration = self.Cal()
+        rt.coordinator.should_detect = lambda i, tracked: i in (0, 30)
+        rt.pose_health_fn = lambda hand, *_: PoseHealthMeasurement(
+            hand != 0, "ok" if hand else "wrist_jump_above_threshold",
+            0.0, 1.0 if hand else 151.0, {0: 0.0, 1: 0.0})
+        first = process_frame(rt, 0, self.frame())
+        anomaly = process_frame(rt, 1, self.frame())
+        forced = process_frame(rt, 2, self.frame())
+        self.assertTrue(first.detection_ran)
+        self.assertFalse(anomaly.detection_ran)
+        self.assertEqual(rt.force_detect_hands, set())
+        self.assertTrue(forced.detection_ran)
+        self.assertEqual(anomaly.diagnostics["forced_detection_hands"], [])
+        self.assertEqual(forced.diagnostics["forced_detection_hands"], [0])
+        json.dumps(anomaly.to_jsonable(), allow_nan=False)
+        self.assertEqual(rt.suspect_hands, {0})
 
     def test_only_lost_hand_reset(self):
         outputs = [{0: self.pose(), 1: self.pose()}, {0: self.pose()}]

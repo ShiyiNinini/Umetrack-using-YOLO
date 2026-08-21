@@ -19,7 +19,7 @@ import cv2
 
 from lib.realtime.capture import StereoVideoCapture
 from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
-from lib.realtime.yolo_state import evaluate_watchdog
+from lib.realtime.yolo_state import evaluate_watchdog, evaluate_pose_health, PoseHealthMeasurement
 from lib.realtime.yolo_obb import YoloObbDetector
 from lib.realtime.yolo_bootstrap import YoloStereoBootstrap
 from lib.realtime.yolo_bootstrap import associate_stereo_detections, assign_hand_identities
@@ -108,6 +108,35 @@ class ReplayRuntime:
     pose_validator: Callable[[Any, Any], Any] | None = None
     projection_observations: dict[int, Any] = field(default_factory=dict)
     max_depth_consistency_mm: float = 100.0
+    suspect_hands: set[int] = field(default_factory=set)
+    force_detect_hands: set[int] = field(default_factory=set)
+    pose_health_reasons: dict[int, str] = field(default_factory=dict)
+    early_seed_status: dict[int, str] = field(default_factory=dict)
+    pose_health_fn: Callable[[int, Any, Any, Any], PoseHealthMeasurement] | None = None
+
+
+def _wrist_point_mm(pose: Any) -> np.ndarray:
+    """Extract a finite wrist point without inventing a fallback value."""
+    transform = getattr(pose, "wrist_xform", None)
+    if transform is not None:
+        try:
+            matrix = np.asarray(transform, dtype=float)
+        except (TypeError, ValueError):
+            matrix = None
+        if matrix is not None and matrix.shape == (4, 4) and np.all(np.isfinite(matrix)):
+            point = matrix[:3, 3].copy()
+            point.setflags(write=False)
+            return point
+    landmarks = getattr(pose, "landmarks", None)
+    try:
+        points = np.asarray(landmarks, dtype=float)
+    except (TypeError, ValueError):
+        points = np.empty((0,))
+    if points.shape == (21, 3) and np.all(np.isfinite(points)):
+        point = points[0].copy()
+        point.setflags(write=False)
+        return point
+    raise ValueError("pose must provide finite wrist_xform or (21, 3) landmarks")
 
 
 def _valid_seed(seed: Any) -> bool:
@@ -213,6 +242,46 @@ def _associate_current_obbs(runtime: ReplayRuntime, detections: Any, previous: M
     return {int(hand): {0: pair.left, 1: pair.right} for hand, pair in assign_hand_identities(pairs, previous)}
 
 
+def _preflight_pose_health(runtime: ReplayRuntime, previous: Mapping[int, Any],
+                           poses: Mapping[int, Any], observations: Mapping[int, Any],
+                           stereo_frame: Any) -> dict[int, PoseHealthMeasurement]:
+    """Evaluate health locally; callers commit the resulting state later."""
+    decisions: dict[int, PoseHealthMeasurement] = {}
+    for hand in sorted(set(previous) - set(poses)):
+        if hand not in (0, 1):
+            raise ValueError("pose health hand index must be 0 or 1")
+        decisions[int(hand)] = PoseHealthMeasurement(
+            False, "tracker_output_missing", 0.0, None, {0: 0.0, 1: 0.0}
+        )
+    # Some unit-level replay fakes intentionally omit calibrated cameras. In
+    # that mode there is no projection to evaluate; real stereo frames always
+    # have both views and are checked strictly below.
+    cameras = getattr(runtime.calibration, "cameras", None)
+    if cameras is None or len(cameras) != 2:
+        return decisions
+    sizes = {0: (stereo_frame.left.shape[1], stereo_frame.left.shape[0]),
+             1: (stereo_frame.right.shape[1], stereo_frame.right.shape[0])}
+    for hand in sorted(set(previous) & set(poses)):
+        if hand not in (0, 1):
+            raise ValueError("pose health hand index must be 0 or 1")
+        observation = observations.get(hand)
+        if not isinstance(observation, Mapping) or not isinstance(observation.get("projected"), Mapping) \
+                or set(observation["projected"]) != {0, 1}:
+            raise ValueError(f"hand {hand} missing pose-health projections")
+        if runtime.pose_health_fn is None:
+            measurement = evaluate_pose_health(
+                observation["projected"], image_size=sizes,
+                previous_wrist_mm=_wrist_point_mm(previous[hand]),
+                current_wrist_mm=_wrist_point_mm(poses[hand]),
+            )
+        else:
+            measurement = runtime.pose_health_fn(hand, previous[hand], poses[hand], observation)
+        if not isinstance(measurement, PoseHealthMeasurement):
+            raise ValueError("pose_health_fn must return PoseHealthMeasurement")
+        decisions[int(hand)] = measurement
+    return decisions
+
+
 def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -> FrameResult:
     """Process exactly one frame, with one optional YOLO and one track call."""
     if frame_index < 0:
@@ -229,7 +298,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
     previous = dict(runtime.previous_poses)
     tracked_ids = sorted(set(previous) & set(runtime.displayable_hands))
-    run_yolo = bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
+    forced_detection_hands = set(runtime.force_detect_hands)
+    if any(hand not in (0, 1) for hand in forced_detection_hands):
+        raise ValueError("force_detect_hands must contain exact IDs 0 and 1")
+    run_yolo = bool(forced_detection_hands) or bool(runtime.coordinator.should_detect(frame_index, tracked_ids))
     detections = []
     seeds: dict[int, Any] = {}
     bootstrap_failures: dict[str, Any] = {}
@@ -275,6 +347,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         consistency = observation.get("depth_consistency")
         if not np.isfinite(consistency) or consistency > runtime.max_depth_consistency_mm:
             raise ValueError(f"hand {hand} depth consistency exceeds threshold")
+    pose_health = _preflight_pose_health(runtime, previous, poses, projection_observations, stereo_frame)
     seed_candidates = dict(seeds)
     watchdog_cache = {}
     if run_yolo:
@@ -328,6 +401,12 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                     runtime.tracker.reset_history([int(hand)])
                 if hasattr(runtime.coordinator, "mark_recovering"):
                     runtime.coordinator.mark_recovering(int(hand))
+    # All fallible detector/association/watchdog/health checks have completed.
+    # Consume only the snapshot that actually caused this detector attempt.
+    if run_yolo:
+        runtime.force_detect_hands.difference_update(forced_detection_hands)
+    for hand, measurement in pose_health.items():
+        runtime.pose_health_reasons[int(hand)] = measurement.reason
     decisions: dict[int, dict[str, Any]] = dict(seed_decisions)
     purge: set[int] = set()
     for hand in list(poses):
@@ -377,6 +456,26 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             # A pose hidden on a detector frame must not reappear merely
             # because tracking continued on an intervening frame.
 
+    # Pose-health anomalies hide only their own hand. A detector verification
+    # that is accepted in the same frame resolves a newly discovered suspect;
+    # otherwise a new suspect gets exactly one tracking-only-frame force.
+    for hand, measurement in pose_health.items():
+        hand = int(hand)
+        if measurement.valid:
+            if run_yolo and decisions.get(hand, {}).get("valid") is True:
+                runtime.suspect_hands.discard(hand)
+                runtime.force_detect_hands.discard(hand)
+            continue
+        if run_yolo and decisions.get(hand, {}).get("valid") is True:
+            runtime.suspect_hands.discard(hand)
+            runtime.force_detect_hands.discard(hand)
+            continue
+        runtime.displayable_hands.discard(hand)
+        if hand not in runtime.suspect_hands:
+            runtime.suspect_hands.add(hand)
+            if not run_yolo:
+                runtime.force_detect_hands.add(hand)
+
     for hand in purge:
         poses.pop(hand, None)
         runtime.displayable_hands.discard(hand)
@@ -397,6 +496,9 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     associated_obbs = {h: value for h, value in current_obbs.items() if h in runtime.displayable_hands}
     fr = FrameResult(frame_index, run_yolo, display_poses, display_seeds, detections,
                      {"bootstrap_failures": bootstrap_failures,
+                      "forced_detection_hands": sorted(forced_detection_hands),
+                      "pose_health": {str(h): measurement.to_jsonable()
+                                      for h, measurement in pose_health.items()},
                       "hands": {str(h): {"tracked": h in display_poses,
                                           "landmarks": (runtime.projection_observations.get(h) or {}).get("landmarks").tolist() if h in display_poses and h in runtime.projection_observations else None,
                                           "raw": (runtime.projection_observations.get(h) or {}).get("projected") if h in display_poses else None,
