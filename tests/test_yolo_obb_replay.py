@@ -344,6 +344,19 @@ class ReplayMatrixTests(unittest.TestCase):
         json.dumps(anomaly.to_jsonable(), allow_nan=False)
         self.assertEqual(rt.suspect_hands, {0})
 
+    def test_success_diagnostics_are_strict_two_hand_public_records(self):
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}], {})
+        rt.calibration = self.Cal()
+        result = process_frame(rt, 0, self.frame())
+        payload = result.to_jsonable()
+        self.assertEqual(set(payload["diagnostics"]["hands"]), {"0", "1"})
+        for hand in payload["diagnostics"]["hands"].values():
+            self.assertEqual(set(hand), {"tracked", "landmarks", "raw", "decision",
+                                         "pose_health_reason", "lifecycle", "anomaly_streak", "suspect"})
+            self.assertEqual(hand["anomaly_streak"], 0)
+            self.assertFalse(hand["suspect"])
+        json.dumps(payload, allow_nan=False)
+
     def test_two_hand_cadence_remains_zero_thirty_sixty(self):
         rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 61, {})
         rt.calibration = object()

@@ -163,8 +163,11 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
                 if key == ord("r"):
                     runtime.previous_poses.clear()
                     runtime.displayable_hands.clear()
-                    if hasattr(runtime, "projection_observations"):
-                        runtime.projection_observations.clear()
+                    for name in ("projection_observations", "suspect_hands", "force_detect_hands",
+                                 "pose_health_reasons", "early_seed_status"):
+                        value = getattr(runtime, name, None)
+                        if hasattr(value, "clear"):
+                            value.clear()
                     if hasattr(runtime.tracker, "reset_history"):
                         runtime.tracker.reset_history([0, 1])
                     for hand in (0, 1):

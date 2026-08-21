@@ -117,6 +117,79 @@ class FrameResult:
 FrameDiagnostics = FrameResult
 
 
+_PUBLIC_LIFECYCLES = {"absent", "detecting", "tracking", "recovering"}
+
+
+def _diagnostic_lifecycle(coordinator: Any, hand: int) -> str:
+    """Return a strict public lifecycle value from real or narrow fake coordinators."""
+    getter = getattr(coordinator, "get_state", None)
+    if getter is None:
+        return "absent"
+    try:
+        state = getter(int(hand))
+    except Exception as exc:
+        raise ValueError(f"coordinator lifecycle for hand {hand} is malformed") from exc
+    value = getattr(state, "value", state)
+    if not isinstance(value, str):
+        try:
+            value = str(value)
+        except Exception as exc:
+            raise ValueError(f"coordinator lifecycle for hand {hand} is malformed") from exc
+    value = value.strip().lower()
+    if value.startswith("handlifecycle."):
+        value = value.split(".", 1)[1]
+    if value not in _PUBLIC_LIFECYCLES:
+        raise ValueError(f"coordinator lifecycle for hand {hand} is unsupported")
+    return value
+
+
+def _diagnostic_streak(coordinator: Any, hand: int) -> int:
+    """Read a coordinator streak without leaking NumPy/bool or accepting junk."""
+    values = getattr(coordinator, "anomaly_streaks", None)
+    if values is None:
+        values = getattr(coordinator, "streaks", None)
+    if values is None:
+        return 0  # Compatibility default for narrow legacy fakes.
+    try:
+        value = values.get(int(hand), 0)
+    except Exception as exc:
+        raise ValueError(f"coordinator anomaly streak for hand {hand} is malformed") from exc
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(f"coordinator anomaly streak for hand {hand} is malformed")
+    value = int(value)
+    if value < 0:
+        raise ValueError(f"coordinator anomaly streak for hand {hand} is malformed")
+    return value
+
+
+def _public_hand_diagnostics(runtime: "ReplayRuntime", display_poses: Mapping[int, Any],
+                             decisions: Mapping[int, Any], pose_health: Mapping[int, Any],
+                             early_status: Mapping[int, str]) -> dict[str, Any]:
+    """Construct the stable two-hand public diagnostic schema."""
+    hands: dict[str, Any] = {}
+    for hand in (0, 1):
+        displayable = hand in display_poses
+        health = "ok" if early_status.get(hand) == "accepted" else str(
+            getattr(pose_health.get(hand), "reason", None)
+            or runtime.pose_health_reasons.get(hand, "not_evaluated")
+        )
+        item: dict[str, Any] = {
+            "tracked": bool(displayable),
+            "landmarks": ((runtime.projection_observations.get(hand) or {}).get("landmarks").tolist()
+                          if displayable and hand in runtime.projection_observations
+                          and (runtime.projection_observations.get(hand) or {}).get("landmarks") is not None else None),
+            "raw": ((runtime.projection_observations.get(hand) or {}).get("projected")
+                    if displayable else None),
+            "decision": decisions.get(hand),
+            "pose_health_reason": health,
+            "lifecycle": _diagnostic_lifecycle(runtime.coordinator, hand),
+            "anomaly_streak": _diagnostic_streak(runtime.coordinator, hand),
+            "suspect": bool(hand in runtime.suspect_hands),
+        }
+        hands[str(hand)] = item
+    return hands
+
+
 @dataclass
 class ReplayRuntime:
     detector: Any
@@ -403,7 +476,12 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                           "forced_detection_hands": sorted(forced_detection_hands),
                           # Frame-local status is diagnostic-only on failure;
                           # runtime.early_seed_status remains last committed.
-                          "early_seed_status": {str(h): status for h, status in early_status.items()}}, str(exc))
+                          "early_seed_status": {str(h): status for h, status in early_status.items()},
+                          "hands": {str(h): {"tracked": False, "landmarks": None, "raw": None,
+                                              "decision": None, "pose_health_reason": "not_evaluated",
+                                              "lifecycle": _diagnostic_lifecycle(runtime.coordinator, h),
+                                              "anomaly_streak": _diagnostic_streak(runtime.coordinator, h),
+                                              "suspect": bool(h in runtime.suspect_hands)} for h in (0, 1)}}, str(exc))
         runtime.frame_results.append(fr)
         raise
     raw_poses = getattr(result, "hand_poses", result if isinstance(result, Mapping) else {})
@@ -615,16 +693,14 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     display_poses = {h: pose for h, pose in poses.items() if h in runtime.displayable_hands}
     display_seeds = {h: seed for h, seed in seeds.items() if h in runtime.displayable_hands}
     associated_obbs = {h: value for h, value in current_obbs.items() if h in runtime.displayable_hands}
+    hands = _public_hand_diagnostics(runtime, display_poses, decisions, pose_health, early_status)
     fr = FrameResult(frame_index, run_yolo, display_poses, display_seeds, detections,
                      {"bootstrap_failures": bootstrap_failures,
                       "forced_detection_hands": sorted(forced_detection_hands),
                       "early_seed_status": {str(h): status for h, status in runtime.early_seed_status.items()},
                       "pose_health": {str(h): measurement.to_jsonable()
                                       for h, measurement in pose_health.items()},
-                      "hands": {str(h): {"tracked": h in display_poses,
-                                          "landmarks": (runtime.projection_observations.get(h) or {}).get("landmarks").tolist() if h in display_poses and h in runtime.projection_observations else None,
-                                          "raw": (runtime.projection_observations.get(h) or {}).get("projected") if h in display_poses else None,
-                                          "decision": decisions.get(h)} for h in (0, 1)}})
+                      "hands": hands})
     fr.associated_obbs = associated_obbs
     runtime.frame_results.append(fr)
     return fr
