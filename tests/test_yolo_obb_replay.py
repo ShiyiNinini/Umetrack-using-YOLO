@@ -408,6 +408,41 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertEqual(result.to_jsonable()["diagnostics"]["hands"]["0"]["lifecycle"], "tracking")
         self.assertEqual(result.to_jsonable()["diagnostics"]["hands"]["1"]["lifecycle"], "tracking")
 
+    def test_real_coordinator_diagnostics_match_each_committed_transition(self):
+        from lib.realtime.yolo_state import YoloTrackingCoordinator, HandLifecycle
+
+        rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 3, {})
+        rt.calibration = self.Cal()
+        rt.coordinator = YoloTrackingCoordinator(search_interval=1, verify_interval=1, max_anomalies=2)
+        rt.coordinator.should_detect = lambda _i, _tracked: True
+        corners = np.array([[190, 190], [210, 190], [210, 210], [190, 210]], float)
+
+        def assert_invariant(result):
+            hands = result.to_jsonable()["diagnostics"]["hands"]
+            for hand in (0, 1):
+                expected = rt.coordinator.get_state(hand).value
+                self.assertEqual(hands[str(hand)]["lifecycle"], expected)
+                self.assertEqual(hands[str(hand)]["anomaly_streak"], rt.coordinator.anomaly_streaks[hand])
+
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs",
+                   return_value={0: {0: corners, 1: corners}, 1: {0: corners, 1: corners}}):
+            assert_invariant(process_frame(rt, 0, self.frame()))  # valid observe -> tracking/0
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={}):
+            assert_invariant(process_frame(rt, 1, self.frame()))  # invalid below threshold -> tracking/1
+            assert_invariant(process_frame(rt, 2, self.frame()))  # threshold -> recovering/2
+
+        rt2 = self.runtime([{}], {})
+        rt2.calibration = self.Cal()
+        rt2.coordinator = YoloTrackingCoordinator(search_interval=1, verify_interval=1, max_anomalies=2)
+        rt2.coordinator.states = {0: HandLifecycle.TRACKING, 1: HandLifecycle.TRACKING}
+        rt2.previous_poses = {0: self.pose(), 1: self.pose()}
+        rt2.displayable_hands = {0, 1}
+        rt2.coordinator.should_detect = lambda _i, _tracked: False
+        result = process_frame(rt2, 0, self.frame())
+        hands = result.to_jsonable()["diagnostics"]["hands"]
+        self.assertEqual({hands[str(h)]["lifecycle"] for h in (0, 1)}, {"absent"})
+        self.assertEqual({hands[str(h)]["anomaly_streak"] for h in (0, 1)}, {0})
+
     def test_two_hand_cadence_remains_zero_thirty_sixty(self):
         rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 61, {})
         rt.calibration = object()
