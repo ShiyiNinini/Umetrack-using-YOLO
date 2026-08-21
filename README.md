@@ -247,11 +247,14 @@ command line.
 
 For each hand, pose health is checked on processed frames. If the tracker
 output is missing, more than 50% of projected landmarks fall outside either
-view, or the wrist jumps by more than 150 mm, that hand requests exactly one
-YOLO attempt on the next processed frame. A strict valid two-view candidate
-may restore only that hand early, before the normal three-anomaly fallback.
-If no candidate is available, the hand retains its internal grace state and
-the existing `max_anomalies=3` fallback; it does not hot-loop. A healthy
+view, or the wrist jumps by more than 150 mm, that hand is anomalous. A new
+anomaly found on a tracking-only frame queues exactly one YOLO attempt on the
+next processed frame. If YOLO already ran on the anomaly frame, its accepted
+verification/candidate resolves it; otherwise the suspect remains hidden and
+continues normal search and the existing three-strike fallback, without a
+duplicate immediate force or hot loop. `tracker_output_missing` may still
+queue the next attempt because there is no current pose to verify. A strict
+valid two-view candidate may restore only that hand early, and a healthy
 sibling hand is not reset. This remains YOLO-only (no MediaPipe/Palm), with
 the existing default intervals, models, and confidence unchanged.
 
