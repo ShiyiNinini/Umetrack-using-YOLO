@@ -357,6 +357,39 @@ class ReplayMatrixTests(unittest.TestCase):
             self.assertFalse(hand["suspect"])
         json.dumps(payload, allow_nan=False)
 
+    def test_malformed_coordinator_diagnostics_reject_before_processing_mutation(self):
+        for kind, value in (("lifecycle", "BROKEN"), ("streak", -1), ("streak", True), ("streak", 1.5)):
+            with self.subTest(kind=kind, value=value):
+                rt = self.runtime([{0: self.pose(), 1: self.pose()}], {})
+                rt.calibration = self.Cal()
+                rt.coordinator.should_detect = lambda _i, _tracked: True
+                rt.force_detect_hands = {0}
+                rt.previous_poses = {0: self.pose()}
+                rt.displayable_hands = {0}
+                rt.projection_observations = {0: {"old": True}}
+                rt.suspect_hands = {0}
+                rt.pose_health_reasons = {0: "old"}
+                rt.early_seed_status = {0: "old"}
+                rt.coordinator.anomaly_streaks = {0: 0, 1: 0}
+                if kind == "lifecycle":
+                    original = rt.coordinator.get_state
+                    rt.coordinator.get_state = lambda hand, original=original: value if hand == 0 else original(hand)
+                else:
+                    rt.coordinator.anomaly_streaks[0] = value
+                before = (list(rt.frame_results), {h: id(v) for h, v in rt.previous_poses.items()}, set(rt.displayable_hands),
+                          dict(rt.projection_observations), set(rt.suspect_hands), set(rt.force_detect_hands),
+                          dict(rt.pose_health_reasons), dict(rt.early_seed_status),
+                          dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
+                          list(rt.tracker.reset_calls), rt.detector.calls, rt.tracker.track_calls)
+                with self.assertRaises(ValueError):
+                    process_frame(rt, 0, self.frame())
+                after = (list(rt.frame_results), {h: id(v) for h, v in rt.previous_poses.items()}, set(rt.displayable_hands),
+                         dict(rt.projection_observations), set(rt.suspect_hands), set(rt.force_detect_hands),
+                         dict(rt.pose_health_reasons), dict(rt.early_seed_status),
+                         dict(rt.coordinator.states), dict(rt.coordinator.anomaly_streaks),
+                         list(rt.tracker.reset_calls), rt.detector.calls, rt.tracker.track_calls)
+                self.assertEqual(after, before)
+
     def test_two_hand_cadence_remains_zero_thirty_sixty(self):
         rt = self.runtime([{0: self.pose(), 1: self.pose()}] * 61, {})
         rt.calibration = object()
@@ -1131,6 +1164,10 @@ class ReplayMatrixTests(unittest.TestCase):
         self.assertEqual(rt.early_seed_status, {0: "accepted"})
         self.assertNotIn(0, rt.pose_health_reasons)
         self.assertEqual(result.to_jsonable()["diagnostics"]["early_seed_status"], {"0": "accepted"})
+        accepted = result.to_jsonable()["diagnostics"]["hands"]["0"]
+        self.assertEqual(result.to_jsonable()["diagnostics"]["forced_detection_hands"], [0])
+        self.assertEqual((accepted["pose_health_reason"], accepted["lifecycle"], accepted["anomaly_streak"], accepted["suspect"]),
+                         ("ok", "tracking", 0, True))
 
     def test_bootstrap_previous_excludes_only_suspect_and_keeps_sibling(self):
         seed = type("S", (), {
@@ -1168,6 +1205,11 @@ class ReplayMatrixTests(unittest.TestCase):
             self.assertIn(0, rt.previous_poses)  # grace pose before strike three
             results.extend(process_frame(rt, i, self.frame()) for i in range(1, 4))
         self.assertEqual(results[0].diagnostics["early_seed_status"], {"0": "unavailable"})
+        unavailable = results[0].to_jsonable()["diagnostics"]["hands"]["0"]
+        self.assertFalse(unavailable["tracked"])
+        self.assertIsNone(unavailable["landmarks"])
+        self.assertIsNone(unavailable["raw"])
+        self.assertNotIn("0", results[0].to_jsonable()["associated_obbs"])
         self.assertNotIn(0, results[0].tracked_hands)
         self.assertEqual(rt.tracker.reset_calls, [[0]])
         self.assertNotIn(0, rt.previous_poses)
@@ -1214,6 +1256,10 @@ class ReplayMatrixTests(unittest.TestCase):
             result = process_frame(rt, 0, self.frame())
         self.assertNotIn(0, result.tracked_hands)
         self.assertIn(1, result.tracked_hands)
+        sibling = result.to_jsonable()["diagnostics"]["hands"]["1"]
+        self.assertTrue(sibling["tracked"])
+        self.assertEqual(sibling["lifecycle"], "tracking")
+        self.assertIsNotNone(sibling["landmarks"])
         self.assertIn((0, False, "identity_mismatch"), observed)
         self.assertEqual(rt.tracker.reset_calls, [[0]])
 
@@ -1231,9 +1277,15 @@ class ReplayMatrixTests(unittest.TestCase):
         associations = {0: seed.detections, 1: seed.detections}
         with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=associations), \
                 patch("run_yolo_obb_umetrack_replay.evaluate_watchdog", return_value=type("M", (), {"valid": False, "reason": "iou_below_threshold"})()):
-            process_frame(rt, 0, self.frame())
+            rejected = process_frame(rt, 0, self.frame())
+        rejected_hand = rejected.to_jsonable()["diagnostics"]["hands"]["0"]
+        self.assertFalse(rejected_hand["tracked"])
+        self.assertIsNone(rejected_hand["landmarks"])
+        self.assertIsNone(rejected_hand["raw"])
+        self.assertTrue(rejected_hand["suspect"])
         self.assertEqual(rt.coordinator.get_state(0), HandLifecycle.RECOVERING)
         stale = process_frame(rt, 1, self.frame())
+        self.assertEqual(stale.diagnostics["early_seed_status"], {})
         self.assertNotIn(0, stale.tracked_hands)
         self.assertNotIn(0, rt.previous_poses)
         self.assertNotIn(0, rt.projection_observations)
@@ -1265,6 +1317,9 @@ class ReplayMatrixTests(unittest.TestCase):
             process_frame(rt, 0, self.frame())
         diagnostics = rt.frame_results[-1].diagnostics
         self.assertEqual(diagnostics["early_seed_status"], {"0": "attempted"})
+        self.assertEqual(set(diagnostics["hands"]), {"0", "1"})
+        self.assertEqual(diagnostics["hands"]["0"]["pose_health_reason"], "not_evaluated")
+        json.dumps(rt.frame_results[-1].to_jsonable(), allow_nan=False)
         self.assertEqual(rt.early_seed_status, {1: "old"})
 
     def test_process_rejects_nonexact_seed_and_association_view_ids(self):

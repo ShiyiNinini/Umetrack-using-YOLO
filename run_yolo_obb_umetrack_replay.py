@@ -129,7 +129,10 @@ def _diagnostic_lifecycle(coordinator: Any, hand: int) -> str:
         state = getter(int(hand))
     except Exception as exc:
         raise ValueError(f"coordinator lifecycle for hand {hand} is malformed") from exc
-    value = getattr(state, "value", state)
+    try:
+        value = getattr(state, "value", state)
+    except Exception as exc:
+        raise ValueError(f"coordinator lifecycle for hand {hand} is malformed") from exc
     if not isinstance(value, str):
         try:
             value = str(value)
@@ -160,6 +163,13 @@ def _diagnostic_streak(coordinator: Any, hand: int) -> int:
     if value < 0:
         raise ValueError(f"coordinator anomaly streak for hand {hand} is malformed")
     return value
+
+
+def _preflight_coordinator_diagnostics(coordinator: Any) -> None:
+    """Validate coordinator public diagnostics before any frame mutation."""
+    for hand in (0, 1):
+        _diagnostic_lifecycle(coordinator, hand)
+        _diagnostic_streak(coordinator, hand)
 
 
 def _public_hand_diagnostics(runtime: "ReplayRuntime", display_poses: Mapping[int, Any],
@@ -396,6 +406,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 if int(expected) != int(actual):
                     raise ValueError(f"calibration {attr} {expected} does not match frame {actual}")
     input_frame = runtime.input_frame_factory(stereo_frame, runtime.calibration)
+    # Coordinator diagnostics are an externally visible strictness boundary.
+    # Reject malformed static payloads before detector/tracker/coordinator state
+    # transitions so a failed frame remains fully atomic.
+    _preflight_coordinator_diagnostics(runtime.coordinator)
     previous = dict(runtime.previous_poses)
     suspect_at_frame_start = {_hand_id(hand, name="suspect_hands hand index")
                               for hand in runtime.suspect_hands}

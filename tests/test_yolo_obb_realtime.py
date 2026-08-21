@@ -97,7 +97,7 @@ class RealtimeEntrypointTests(unittest.TestCase):
         runtime = SimpleNamespace(previous_poses={0: object()}, displayable_hands={0, 1},
                                   projection_observations={0: object()}, suspect_hands={0},
                                   force_detect_hands={1}, pose_health_reasons={0: "old"},
-                                  early_seed_status={1: "old"},
+                                  early_seed_status={1: "old"}, previous_landmarks={0: object()},
                                   coordinator=SimpleNamespace(mark_absent=lambda h: absent.append(h)),
                                   tracker=SimpleNamespace(reset_history=lambda hands: resets.append(hands)),
                                   calibration=SimpleNamespace(cameras=[SimpleNamespace(width=848, height=800)] * 2, camera_angles=[0.0, 0.0]),
@@ -108,6 +108,7 @@ class RealtimeEntrypointTests(unittest.TestCase):
         self.assertEqual(runtime.previous_poses, {})
         self.assertEqual(runtime.displayable_hands, set())
         self.assertEqual(runtime.projection_observations, {})
+        self.assertEqual(runtime.previous_landmarks, {})
         self.assertEqual(runtime.suspect_hands, set())
         self.assertEqual(runtime.force_detect_hands, set())
         self.assertEqual(runtime.pose_health_reasons, {})
