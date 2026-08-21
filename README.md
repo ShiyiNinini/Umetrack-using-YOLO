@@ -245,9 +245,11 @@ when both hands are stable, verification uses `--verify-interval` (default
 `30`, the stable two-hand default). Both options can be overridden on the
 command line.
 
-For each hand, pose health is checked on processed frames. If the tracker
-output is missing, more than 50% of projected landmarks fall outside either
-view, or the wrist jumps by more than 150 mm, that hand is anomalous. A new
+For continuously tracked hands with previous/current pose context, pose
+health is checked on processed frames. Newly seeded hands are instead
+validated by the stereo projected-OBB watchdog. If tracker output is missing,
+more than 50% of projected landmarks fall outside either view, or the wrist
+jumps by more than 150 mm, that hand is anomalous. A new
 anomaly found on a tracking-only frame queues exactly one YOLO attempt on the
 next processed frame. If YOLO already ran on the anomaly frame, its accepted
 verification/candidate resolves it; otherwise the suspect remains hidden and
