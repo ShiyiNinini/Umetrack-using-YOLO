@@ -37,6 +37,26 @@ def _hand_id(value: Any, *, name: str = "hand index") -> int:
     return int(value)
 
 
+def _view_id(value: Any, *, name: str = "view index") -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) not in (0, 1):
+        raise ValueError(f"{name} must be an exact view index 0 or 1")
+    return int(value)
+
+
+def _view_mapping(value: Any, *, name: str) -> dict[int, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a mapping")
+    normalized: dict[int, Any] = {}
+    for key, item in value.items():
+        view = _view_id(key, name=f"{name} view index")
+        if view in normalized:
+            raise ValueError(f"{name} contains duplicate normalized view index")
+        normalized[view] = item
+    if set(normalized) != {0, 1}:
+        raise ValueError(f"{name} must contain both views")
+    return normalized
+
+
 def _jsonable(value: Any) -> Any:
     """Convert replay records to strict JSON-native values.
 
@@ -149,15 +169,16 @@ def _wrist_point_mm(pose: Any) -> np.ndarray:
 
 def _valid_seed(seed: Any) -> bool:
     crops = getattr(seed, "crop_cameras", seed)
-    return isinstance(crops, Mapping) and set(crops) == {0, 1}
+    try:
+        _view_mapping(crops, name="seed crop cameras")
+    except ValueError:
+        return False
+    return True
 
 
 def _validate_seed_payload(seed: Any) -> None:
-    if not _valid_seed(seed):
-        raise ValueError("seeded hand must contain both views")
-    detections = getattr(seed, "detections", None)
-    if not isinstance(detections, Mapping) or set(detections) != {0, 1}:
-        raise ValueError("seed detections must contain both views")
+    crops = _view_mapping(getattr(seed, "crop_cameras", seed), name="seed crop cameras")
+    detections = _view_mapping(getattr(seed, "detections", None), name="seed detections")
     for detection in detections.values():
         corners = np.asarray(getattr(detection, "corners", detection))
         if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
@@ -341,6 +362,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 seeds[hand] = value
         early_attempts = {hand for hand in seeds if hand in suspect_at_frame_start
                           and hand not in lifecycle_allowed}
+        early_status = {int(hand): "unavailable" for hand in sorted(suspect_at_frame_start)}
         # Association is detector-derived input and must be checked before an
         # early history reset or tracker inference can mutate anything else.
         current_obbs = _associate_current_obbs(runtime, detections, bootstrap_previous)
@@ -350,8 +372,8 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
             _hand_id(hand, name="current OBB hand index")
             if int(hand) not in (0, 1):
                 raise ValueError("current OBB association returned invalid hand index")
-            if not isinstance(association, Mapping) or set(association) != {0, 1}:
-                raise ValueError(f"hand {hand} stereo association must contain views 0 and 1")
+            association = _view_mapping(association, name=f"hand {hand} stereo association")
+            current_obbs[int(hand)] = association
             for detection in association.values():
                 corners = np.asarray(getattr(detection, "corners", detection))
                 if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
@@ -362,6 +384,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         # the watchdog below; a detector crop can be structurally valid but
         # still geometrically inconsistent with the UmeTrack output.
     if run_yolo and early_attempts:
+        early_status.update({int(hand): "attempted" for hand in sorted(early_attempts)})
         if hasattr(runtime.tracker, "reset_history"):
             for hand in sorted(early_attempts):
                 runtime.tracker.reset_history([int(hand)])
@@ -377,7 +400,10 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
     except Exception as exc:
         fr = FrameResult(frame_index, run_yolo, {}, seeds, detections,
                          {"bootstrap_failures": bootstrap_failures,
-                          "forced_detection_hands": sorted(forced_detection_hands)}, str(exc))
+                          "forced_detection_hands": sorted(forced_detection_hands),
+                          # Frame-local status is diagnostic-only on failure;
+                          # runtime.early_seed_status remains last committed.
+                          "early_seed_status": {str(h): status for h, status in early_status.items()}}, str(exc))
         runtime.frame_results.append(fr)
         raise
     raw_poses = getattr(result, "hand_poses", result if isinstance(result, Mapping) else {})
@@ -417,8 +443,6 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
                 watchdog_cache[int(hand)] = (valid, reason)
     seed_decisions: dict[int, dict[str, Any]] = {}
     rejected_seeds: set[int] = set()
-    if run_yolo:
-        early_status = {int(hand): "unavailable" for hand in sorted(suspect_at_frame_start)}
     if seed_candidates:
         missing = set(seed_candidates) - set(projection_observations)
         if missing:
@@ -426,8 +450,7 @@ def process_frame(runtime: ReplayRuntime, frame_index: int, stereo_frame: Any) -
         sizes = {0: (stereo_frame.left.shape[1], stereo_frame.left.shape[0]), 1: (stereo_frame.right.shape[1], stereo_frame.right.shape[0])}
         for hand in seed_candidates:
             observation = projection_observations[hand]
-            if set(observation.get("obbs", {})) != {0, 1}:
-                raise ValueError(f"seeded hand {hand} missing stereo OBB observations")
+            _view_mapping(observation.get("obbs", {}), name=f"seeded hand {hand} stereo OBB observations")
             if not used_association:
                 raise ValueError(f"seeded hand {hand} missing stereo OBB association")
             association = current_obbs.get(hand)

@@ -1240,6 +1240,34 @@ class ReplayMatrixTests(unittest.TestCase):
         rt = self.runtime([{0: self.pose()}], {0.5: seed})
         with self.assertRaisesRegex(ValueError, "bootstrap hand index"):
             process_frame(rt, 0, self.frame())
+
+    def test_early_attempt_exception_reports_current_status_not_stale_runtime_status(self):
+        seed = type("S", (), {"crop_cameras": {0: object(), 1: object()}, "detections": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}})()
+        rt = self.runtime([{0: self.pose()}], {0: seed})
+        rt.calibration = self.Cal(); rt.coordinator.states = {0: "tracking", 1: "tracking"}
+        rt.suspect_hands = {0}; rt.force_detect_hands = {0}; rt.early_seed_status = {1: "old"}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={0: seed.detections}), \
+                patch.object(rt, "pose_validator", side_effect=ValueError("boom")), \
+                self.assertRaises(ValueError):
+            process_frame(rt, 0, self.frame())
+        diagnostics = rt.frame_results[-1].diagnostics
+        self.assertEqual(diagnostics["early_seed_status"], {"0": "attempted"})
+        self.assertEqual(rt.early_seed_status, {1: "old"})
+
+    def test_process_rejects_nonexact_seed_and_association_view_ids(self):
+        detections = {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}
+        for crops, message in (({True: object(), 1: object()}, "seed crop"),
+                               ({0.0: object(), 1: object()}, "seed crop"),
+                               ({0: object(), "1": object()}, "seed crop")):
+            seed = type("S", (), {"crop_cameras": crops, "detections": detections})()
+            rt = self.runtime([{0: self.pose()}], {0: seed}); rt.suspect_hands = {0}
+            with self.subTest(crops=crops), self.assertRaisesRegex(ValueError, "view index"):
+                process_frame(rt, 0, self.frame())
+            self.assertEqual(rt.tracker.reset_calls, [])
+        rt = self.runtime([{0: self.pose()}], {})
+        bad_association = {0: {True: np.zeros((4, 2)), 1: np.zeros((4, 2))}}
+        with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value=bad_association), self.assertRaisesRegex(ValueError, "view index"):
+            process_frame(rt, 0, self.frame())
         rt = self.runtime([{0: self.pose()}], {})
         with patch("run_yolo_obb_umetrack_replay._associate_current_obbs", return_value={"0": {0: np.zeros((4, 2)), 1: np.zeros((4, 2))}}), self.assertRaisesRegex(ValueError, "current OBB hand index"):
             process_frame(rt, 0, self.frame())
