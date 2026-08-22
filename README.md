@@ -133,9 +133,12 @@ Import RealSense before OpenCV when diagnosing a local binding. Confirm that
 `import pyrealsense2 as rs` succeeds and that the T265 enumerates before
 starting the tracking command.
 
-The runtime's default model remains the historical repository-root `best.pt`.
-Pass `--yolo-model models/best_v4.pt` explicitly to use the bundled release
-weights.
+For backward compatibility, the runtime and replay code default to the
+repository-root `best.pt`. This release intentionally bundles only
+`models/best_v4.pt`, not a root `best.pt`. Therefore, pass
+`--yolo-model models/best_v4.pt` for realtime and `--model models/best_v4.pt`
+for replay, unless you separately place your own compatible `best.pt` at the
+repository root. All public commands below pass the bundled model explicitly.
 
 ## Prepare T265 Calibration
 
@@ -202,8 +205,11 @@ diagnostics include `forced_detection_hands` and
 `rejected`, or `unavailable`. Each hand record reports `tracked`, `lifecycle`,
 `anomaly_streak`, `suspect`, `pose_health_reason`, `decision`, `landmarks`,
 and `raw`. `landmarks` contains the accepted UmeTrack 21x3 world landmarks;
-`raw` retains detector/watchdog measurements when available. A hidden hand's
-landmarks and accepted overlay data are omitted or null according to its state.
+`raw` contains per-view projected-landmark observations for a displayable
+hand. Accepted detector associations are reported separately in top-level
+`associated_obbs`; the watchdog outcome is `decision`, and pose health is
+reported by `pose_health` and `pose_health_reason`. A hidden hand's landmarks
+and accepted overlay data are omitted or null according to its state.
 
 ## Offline Replay
 
