@@ -98,7 +98,7 @@ entrypoints are not the recommended discovery/recovery pipeline here.
 
 ## Requirements
 
-- Python 3.9 in a Conda environment
+- Python 3.9.12 in a Conda environment
 - PyTorch and PyTorch3D
 - NumPy, SciPy, OpenCV, and Ultralytics
 - Intel `librealsense` Python bindings and an Intel RealSense T265
@@ -109,29 +109,62 @@ The T265 must expose both infrared fisheye views at native `848x800`.
 
 ## Installation
 
-Create the environment and install the upstream Python requirements:
+Create the environment first. Install PyTorch before PyTorch3D; select the
+PyTorch command for the host from the [official PyTorch
+selector](https://pytorch.org/get-started/locally/). This is the previously
+verified CUDA 11.8 example, not a requirement for CPU or Apple Silicon:
 
 ```bash
-conda create -n umetrack python=3.9
-conda run -n umetrack python -m pip install av numpy scipy opencv-python
+conda create -n umetrack python=3.9.12
+conda run -n umetrack python -m pip install torch torchvision torchaudio \
+  --index-url https://download.pytorch.org/whl/cu118
+```
+
+Then install the remaining Python packages and PyTorch3D:
+
+```bash
+conda run -n umetrack python -m pip install av numpy scipy opencv-python ultralytics
 conda run -n umetrack python -m pip install \
   "git+https://github.com/facebookresearch/pytorch3d.git@stable"
-conda run -n umetrack python -m pip install torch torchvision torchaudio
-conda run -n umetrack python -m pip install ultralytics
 ```
 
-Install `pyrealsense2` using the supported package for the host. On macOS,
-the T265 commonly requires a local source build of librealsense with Python
-3.9 bindings. If the binding is outside Python's search path, use a generic
-fallback such as:
+On Windows or Linux, first try the Python wheel:
 
 ```bash
-export PYTHONPATH=/absolute/path/to/librealsense/build-py39/wrappers/python:$PYTHONPATH
+conda run -n umetrack python -m pip install pyrealsense2
+conda run -n umetrack python -c \
+  "import pyrealsense2 as rs; print('T265 devices:', rs.context().query_devices().size())"
 ```
 
-Import RealSense before OpenCV when diagnosing a local binding. Confirm that
-`import pyrealsense2 as rs` succeeds and that the T265 enumerates before
-starting the tracking command.
+The smoke command should report at least one device with the T265 connected.
+Import RealSense before OpenCV when diagnosing a local binding.
+
+On macOS, especially with a T265, build the Python binding from librealsense
+v2.53.1 when the wheel does not enumerate the device. The T265 is
+discontinued, so current device and macOS compatibility varies:
+
+```bash
+git clone --branch v2.53.1 https://github.com/IntelRealSense/librealsense.git \
+  /absolute/path/to/librealsense
+conda run -n umetrack cmake -S /absolute/path/to/librealsense \
+  -B /absolute/path/to/librealsense/build-py39 \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DBUILD_PYTHON_BINDINGS=ON \
+  -DPYTHON_EXECUTABLE="$(conda run -n umetrack python -c 'import sys; print(sys.executable)')" \
+  -DBUILD_EXAMPLES=OFF -DBUILD_GRAPHICAL_EXAMPLES=OFF \
+  -DBUILD_TOOLS=OFF -DBUILD_WITH_OPENMP=OFF
+conda run -n umetrack cmake --build /absolute/path/to/librealsense/build-py39 \
+  --target pyrealsense2 pybackend2 -j 4
+export PYTHONPATH=/absolute/path/to/librealsense/build-py39/wrappers/python:$PYTHONPATH
+conda run -n umetrack python -c \
+  "import pyrealsense2 as rs; print('T265 devices:', rs.context().query_devices().size())"
+```
+
+If CMake stops at the bundled pybind11 minimum-version policy, update the
+`cmake_minimum_required` line in
+`/absolute/path/to/librealsense/third-party/pybind11/CMakeLists.txt` to
+`VERSION 3.5`, then rerun the configure and build commands. Confirm that the
+T265 enumerates before starting tracking.
 
 For backward compatibility, the runtime and replay code default to the
 repository-root `best.pt`. This release intentionally bundles only
@@ -258,6 +291,11 @@ snapshot, not a permanent guarantee for future changes or host environments.
   recovery acceptance; measure those behaviors on the target device.
 - Detector quality depends on the capture domain, lighting, occlusion, and
   the supplied YOLO OBB weights.
+- The bundled weights were supplied by the repository owner as a
+  project-specific trained artifact. This release does not include the
+  training dataset, training configuration, or training metrics; see the
+  [model README](models/README.md). The repository owner is responsible for
+  confirming rights to redistribute the weights and any associated data.
 
 ## Upstream UmeTrack Attribution
 
