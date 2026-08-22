@@ -13,6 +13,8 @@ The complete local license text is [LICENSE-AGPL-3.0.txt](LICENSE-AGPL-3.0.txt).
 
 `best_v4.pt` is a project-specific trained artifact supplied by the repository owner for this release. The training dataset, configuration, metrics, and full training provenance are not included in this repository. The checksum identifies the exact artifact but does not establish authorship or data rights. Repository owner/distributors are responsible for confirming rights to publish/redistribute the weights and any training data.
 
+The repository owner confirmed authorization to publish this exact `best_v4.pt` artifact in this repository on 2026-08-22. This confirmation does not add missing training dataset, configuration, or metrics provenance and does not replace downstream users' responsibility to comply with applicable licenses.
+
 ## Loading and runtime selection
 
 PyTorch `.pt` files use pickle and may execute code when loaded. Only load this trusted checksum/source; do not load untrusted replacement weights.
