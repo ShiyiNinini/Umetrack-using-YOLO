@@ -139,6 +139,16 @@ conda run -n umetrack python -c \
 The smoke command should report at least one device with the T265 connected.
 Import RealSense before OpenCV when diagnosing a local binding.
 
+Before building on macOS, ensure Xcode Command Line Tools, CMake, Git, and a
+working C/C++ toolchain are available. Install the command-line tools with
+`xcode-select --install`. Homebrew is optional; if it is available, this is a
+convenient way to install CMake and Git:
+
+```bash
+xcode-select --install
+brew install cmake git
+```
+
 On macOS, especially with a T265, build the Python binding from librealsense
 v2.53.1 when the wheel does not enumerate the device. The T265 is
 discontinued, so current device and macOS compatibility varies:
