@@ -11,7 +11,7 @@ The complete local license text is [LICENSE-AGPL-3.0.txt](LICENSE-AGPL-3.0.txt).
 
 ## Provenance
 
-This is a selected project-trained artifact supplied from the user's FYP workspace. No dataset or training authorship details are asserted here. The checksum above is authoritative for this release; verify it before loading or redistributing the file.
+`best_v4.pt` is a project-specific trained artifact supplied by the repository owner for this release. The training dataset, configuration, metrics, and full training provenance are not included in this repository. The checksum identifies the exact artifact but does not establish authorship or data rights. Repository owner/distributors are responsible for confirming rights to publish/redistribute the weights and any training data.
 
 ## Loading and runtime selection
 
