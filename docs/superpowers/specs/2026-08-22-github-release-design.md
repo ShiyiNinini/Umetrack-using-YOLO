@@ -17,7 +17,7 @@ The release contains:
 - realtime and offline replay entry points;
 - automated pipeline, replay, realtime, calibration, and overlay tests;
 - `models/best_v4.pt` copied from
-  `/Users/nishiyi/Documents/FYP/best_v4.pt`;
+  `/absolute/path/to/best_v4.pt`;
 - the project documentation and design/implementation records.
 
 The device-specific T265 calibration JSON is not published. The README tells

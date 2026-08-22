@@ -423,8 +423,8 @@ and rejoin states:
 env MPLCONFIGDIR=/private/tmp/umetrack-mpl \
     XDG_CACHE_HOME=/private/tmp/umetrack-cache \
 conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
-  --calibration /Users/nishiyi/Documents/FYP/T265-dataset/t265_calibration.json \
-  --yolo-model /Users/nishiyi/Documents/FYP/best.pt \
+  --calibration /absolute/path/to/t265_calibration.json \
+  --yolo-model /absolute/path/to/best.pt \
   --preview --json-output --max-frames 300
 ```
 
@@ -442,4 +442,3 @@ near the configured 10/30-frame schedule rather than a recovering-hand hot loop.
 git add README.md tests/test_yolo_obb_pipeline.py tests/test_yolo_obb_replay.py tests/test_yolo_obb_realtime.py
 git commit -m "Document stable realtime hand tracking"
 ```
-

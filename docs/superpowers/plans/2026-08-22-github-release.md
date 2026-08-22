@@ -25,9 +25,9 @@
 - [ ] **Step 1: Verify the source model before copying**
 
 ```bash
-test -f /Users/nishiyi/Documents/FYP/best_v4.pt
-ls -lh /Users/nishiyi/Documents/FYP/best_v4.pt
-shasum -a 256 /Users/nishiyi/Documents/FYP/best_v4.pt
+test -f /absolute/path/to/best_v4.pt
+ls -lh /absolute/path/to/best_v4.pt
+shasum -a 256 /absolute/path/to/best_v4.pt
 ```
 
 Expected: file size is about 5.7 MB and SHA-256 is
@@ -37,7 +37,7 @@ Expected: file size is about 5.7 MB and SHA-256 is
 
 ```bash
 conda run -n umetrack python -c \
-  "from ultralytics import YOLO; m=YOLO('/Users/nishiyi/Documents/FYP/best_v4.pt'); print(m.task); print(m.names)"
+  "from ultralytics import YOLO; m=YOLO('/absolute/path/to/best_v4.pt'); print(m.task); print(m.names)"
 ```
 
 Expected:
@@ -51,15 +51,15 @@ obb
 
 ```bash
 mkdir -p models
-cp /Users/nishiyi/Documents/FYP/best_v4.pt models/best_v4.pt
+cp /absolute/path/to/best_v4.pt models/best_v4.pt
 ```
 
 Binary assets cannot be created through a text patch; use a direct byte-for-byte
 copy, then verify both hashes match:
 
 ```bash
-shasum -a 256 /Users/nishiyi/Documents/FYP/best_v4.pt models/best_v4.pt
-cmp /Users/nishiyi/Documents/FYP/best_v4.pt models/best_v4.pt
+shasum -a 256 /absolute/path/to/best_v4.pt models/best_v4.pt
+cmp /absolute/path/to/best_v4.pt models/best_v4.pt
 ```
 
 Expected: identical hashes and `cmp` exits 0.
@@ -194,7 +194,7 @@ conda run -n umetrack python run_yolo_obb_umetrack_realtime.py --help
 test -f models/best_v4.pt
 test -f tools/export_t265_calibration.py
 test -f run_yolo_obb_umetrack_replay.py
-rg -n "/Users/nishiyi|T265-dataset/t265_calibration|/private/tmp" README.md
+rg -n '/Users/[^[:space:]]+|T265-dataset/t265_calibration|/private/tmp' README.md
 ```
 
 Expected: every documented flag/file exists, and the final `rg` prints nothing.

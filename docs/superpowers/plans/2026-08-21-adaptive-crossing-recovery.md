@@ -108,7 +108,7 @@ Also add a regression showing the existing coordinator still schedules two stabl
 - [ ] **Step 2: Run the focused pipeline suite and confirm RED**
 
 ```bash
-cd /private/tmp/UmeTrack-main-live-20260819
+# Run from the repository root.
 conda run -n umetrack python -m unittest discover -s tests -p 'test_yolo_obb_pipeline.py'
 ```
 
@@ -719,12 +719,12 @@ git commit -m "Document adaptive crossing recovery"
 Only after automated tests pass and the Viewer/other capture processes are closed:
 
 ```bash
-cd /private/tmp/UmeTrack-main-live-20260819
+# Run from the repository root.
 env MPLCONFIGDIR=/private/tmp/umetrack-mpl \
     XDG_CACHE_HOME=/private/tmp/umetrack-cache \
     conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
-      --calibration /Users/nishiyi/Documents/FYP/T265-dataset/t265_calibration.json \
-      --yolo-model /Users/nishiyi/Documents/FYP/best_v4.pt \
+      --calibration /absolute/path/to/t265_calibration.json \
+      --yolo-model /absolute/path/to/best_v4.pt \
       --preview --json-output --verify-interval 30 --search-interval 10 \
       --max-frames 600 \
       > /private/tmp/t265_adaptive_crossing.jsonl
