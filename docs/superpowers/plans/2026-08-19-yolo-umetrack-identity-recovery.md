@@ -420,8 +420,8 @@ With the T265 connected and the user ready to show left-only, right-only, both,
 and rejoin states:
 
 ```bash
-env MPLCONFIGDIR=/private/tmp/umetrack-mpl \
-    XDG_CACHE_HOME=/private/tmp/umetrack-cache \
+env MPLCONFIGDIR="${TMPDIR:-/tmp}/umetrack-mpl" \
+    XDG_CACHE_HOME="${TMPDIR:-/tmp}/umetrack-cache" \
 conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
   --calibration /absolute/path/to/t265_calibration.json \
   --yolo-model /absolute/path/to/best.pt \

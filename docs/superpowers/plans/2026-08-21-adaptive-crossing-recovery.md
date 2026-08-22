@@ -720,14 +720,14 @@ Only after automated tests pass and the Viewer/other capture processes are close
 
 ```bash
 # Run from the repository root.
-env MPLCONFIGDIR=/private/tmp/umetrack-mpl \
-    XDG_CACHE_HOME=/private/tmp/umetrack-cache \
+env MPLCONFIGDIR="${TMPDIR:-/tmp}/umetrack-mpl" \
+    XDG_CACHE_HOME="${TMPDIR:-/tmp}/umetrack-cache" \
     conda run -n umetrack python run_yolo_obb_umetrack_realtime.py \
       --calibration /absolute/path/to/t265_calibration.json \
       --yolo-model /absolute/path/to/best_v4.pt \
       --preview --json-output --verify-interval 30 --search-interval 10 \
       --max-frames 600 \
-      > /private/tmp/t265_adaptive_crossing.jsonl
+      > /absolute/path/to/t265_adaptive_crossing.jsonl
 ```
 
 Expected acceptance evidence:

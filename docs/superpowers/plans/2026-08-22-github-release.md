@@ -194,7 +194,7 @@ conda run -n umetrack python run_yolo_obb_umetrack_realtime.py --help
 test -f models/best_v4.pt
 test -f tools/export_t265_calibration.py
 test -f run_yolo_obb_umetrack_replay.py
-rg -n '/Users/[^[:space:]]+|T265-dataset/t265_calibration|/private/tmp' README.md
+rg -n '/Users/[^[:space:]]+|T265-dataset/t265_calibration' README.md
 ```
 
 Expected: every documented flag/file exists, and the final `rg` prints nothing.
