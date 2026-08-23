@@ -135,6 +135,9 @@ hand_id: int
 handedness: "left" | "right" | null
 handedness_source: str
 landmarks_world_mm: float[21][3] | null
+projected_landmarks: mapping[int, {points: float[21][2], visible: bool[21]]] | null
+coordinate_frame: str
+coordinate_units: str
 tracked: bool
 lifecycle: str
 pose_health_reason: str
@@ -324,4 +327,3 @@ The offline JSONL reader and realtime adapter must share `schema.HandSample`.
 The feature formulas, temporal state rules, and output semantics must remain
 unchanged. Realtime integration is a separate milestone after offline feature
 distribution has been measured.
-
