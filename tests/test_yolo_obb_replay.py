@@ -156,7 +156,8 @@ class ReplayRuntimeTests(unittest.TestCase):
 
     def test_parser_defaults(self):
         args = build_parser().parse_args(["--left-video", "l", "--right-video", "r", "--calibration", "c", "--output", "o", "--json-output", "j"])
-        self.assertEqual(args.model, str(Path(__file__).resolve().parents[1] / "best.pt"))
+        self.assertIsNone(args.model)
+        self.assertEqual(args.model_choice, "pipeline2")
         self.assertEqual((args.min_num_crops, args.search_interval, args.verify_interval, args.anomalies, args.margin), (2, 10, 30, 3, 1.4))
         self.assertIsNone(args.max_frames)
 

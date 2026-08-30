@@ -82,7 +82,7 @@ measured on the target T265 and is not claimed from tests alone.
 
 ## Repository Layout
 
-- `models/pipeline2.pt` — selected YOLO OBB weights; see the model-specific
+- `models/pipeline0.pt` and `models/pipeline2.pt` — switchable YOLO OBB weights; see the model-specific
   [README](models/README.md) and [AGPL license](models/LICENSE-AGPL-3.0.txt).
 - `run_yolo_obb_umetrack_realtime.py` — native T265 realtime entrypoint.
 - `run_yolo_obb_umetrack_replay.py` — deterministic synchronized-video replay.
@@ -177,7 +177,9 @@ If CMake stops at the bundled pybind11 minimum-version policy, update the
 T265 enumerates before starting tracking.
 
 The runtime and replay code default to the bundled `models/pipeline2.pt`.
-You can override it with `--yolo-model` (realtime) or `--model` (replay).
+Use `--model-choice pipeline0` or `--model-choice pipeline2` to switch between
+the bundled models. You can also provide a custom path with `--yolo-model`
+(realtime) or `--model` (replay); an explicit path takes precedence.
 
 ## Prepare T265 Calibration
 

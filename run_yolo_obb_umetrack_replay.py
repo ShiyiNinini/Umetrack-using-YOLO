@@ -13,7 +13,7 @@ import math
 from numbers import Integral
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 import cv2
@@ -27,7 +27,22 @@ from lib.realtime.yolo_bootstrap import associate_stereo_detections, assign_hand
 from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 
 
-DEFAULT_MODEL = str(Path(__file__).resolve().parent / "models" / "pipeline2.pt")
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+MODEL_CHOICES = {
+    "pipeline0": str(MODEL_DIR / "pipeline0.pt"),
+    "pipeline2": str(MODEL_DIR / "pipeline2.pt"),
+}
+DEFAULT_MODEL = MODEL_CHOICES["pipeline2"]
+
+
+def resolve_model_path(explicit: Optional[str], choice: str = "pipeline2") -> str:
+    """Resolve a bundled model profile, with an explicit path taking precedence."""
+    if explicit:
+        return explicit
+    try:
+        return MODEL_CHOICES[choice]
+    except KeyError:
+        raise ValueError(f"unknown model choice: {choice}") from None
 
 
 def _hand_id(value: Any, *, name: str = "hand index") -> int:
@@ -739,7 +754,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--left-video", required=True)
     p.add_argument("--right-video", required=True)
     p.add_argument("--calibration", required=True)
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--model", default=None, help="YOLO OBB model path (overrides --model-choice)")
+    p.add_argument("--model-choice", choices=tuple(MODEL_CHOICES), default="pipeline2",
+                   help="bundled model profile (default: pipeline2)")
     p.add_argument("--output", required=True)
     p.add_argument("--json-output", required=True)
     p.add_argument("--min-num-crops", type=int, default=2)
@@ -775,6 +792,7 @@ def _positive_int(value: Any) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    args.model = resolve_model_path(args.model, args.model_choice)
     for path, label in ((args.left_video, "left video"), (args.right_video, "right video"),
                         (args.calibration, "calibration"), (args.model, "model")):
         if not Path(path).is_file():

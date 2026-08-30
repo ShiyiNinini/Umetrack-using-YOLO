@@ -1,7 +1,9 @@
 # Bundled YOLO model
 
-This directory contains the selected project-trained YOLO OBB artifact:
+This directory contains the project-trained YOLO OBB artifacts:
 
+- `pipeline0.pt` — source: `/Users/nishiyi/Documents/Pipeline/pipeline0.pt`
+- SHA-256: `e97f3b40d33793f32eedfddd7c1dc4eb3a129dd15fa16c1860863324381ba371`
 - `pipeline2.pt` — 5,984,668 bytes
 - SHA-256: `c727234d0be3f1399569e4f9d7e5d9642175d3d55d463c1fe06a2ed0c6d47943`
 - Ultralytics metadata: `task=obb`; class names `0=left_hand`, `1=right_hand`
@@ -11,9 +13,9 @@ The complete local license text is [LICENSE-AGPL-3.0.txt](LICENSE-AGPL-3.0.txt).
 
 ## Provenance
 
-`pipeline2.pt` is a project-specific trained artifact supplied by the repository owner for this release. The training dataset, configuration, metrics, and full training provenance are not included in this repository. The checksum identifies the exact artifact but does not establish authorship or data rights. Repository owner/distributors are responsible for confirming rights to publish/redistribute the weights and any training data.
+`pipeline0.pt` and `pipeline2.pt` are project-specific trained artifacts supplied by the repository owner. The training dataset, configuration, metrics, and full training provenance are not included in this repository. The checksums identify the exact artifacts but do not establish authorship or data rights. Repository owner/distributors are responsible for confirming rights to publish/redistribute the weights and any training data.
 
-The repository owner confirmed authorization to publish this exact `pipeline2.pt` artifact in this repository on 2026-08-30. This confirmation does not add missing training dataset, configuration, or metrics provenance and does not replace downstream users' responsibility to comply with applicable licenses.
+The repository owner confirmed authorization to publish these exact artifacts in this repository on 2026-08-30. This confirmation does not add missing training dataset, configuration, or metrics provenance and does not replace downstream users' responsibility to comply with applicable licenses.
 
 ## Loading and runtime selection
 
@@ -29,6 +31,12 @@ For replay, use:
 
 ```bash
 --model models/pipeline2.pt
+
+Switch the bundled profile without changing paths:
+
+```bash
+--model-choice pipeline0
+```
 ```
 
 This deliberate path selection requires no code or default change.

@@ -8,7 +8,8 @@ class RealtimeEntrypointTests(unittest.TestCase):
     def test_parser_defaults_to_project_best_model_and_has_runtime_flags(self):
         from run_yolo_obb_umetrack_realtime import build_parser
         args = build_parser().parse_args(["--calibration", "cal.json"])
-        self.assertTrue(args.yolo_model.endswith("/best.pt"))
+        self.assertIsNone(args.yolo_model)
+        self.assertEqual(args.model_choice, "pipeline2")
         self.assertIsNone(args.max_frames)
         self.assertFalse(args.preview)
         self.assertFalse(args.json_output)

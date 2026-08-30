@@ -22,7 +22,8 @@ from lib.realtime.overlay import make_preview_image, render_yolo_detections
 from lib.tracker.tracker import HandTracker, HandTrackerOpts
 
 from run_yolo_obb_umetrack_replay import (
-    DEFAULT_MODEL, FrameResult, ReplayRuntime, _landmarks_for_pose,
+    DEFAULT_MODEL, MODEL_CHOICES, FrameResult, ReplayRuntime, _landmarks_for_pose,
+    resolve_model_path,
     process_frame,
 )
 
@@ -60,7 +61,9 @@ def _input_frame(frame, calibration):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibration", required=True, help="T265 stereo calibration JSON")
-    parser.add_argument("--yolo-model", default=DEFAULT_MODEL, help="Ultralytics OBB model (default: models/pipeline2.pt)")
+    parser.add_argument("--yolo-model", default=None, help="Ultralytics OBB model path (overrides --model-choice)")
+    parser.add_argument("--model-choice", choices=tuple(MODEL_CHOICES), default="pipeline2",
+                        help="bundled model profile (default: pipeline2)")
     parser.add_argument("--max-frames", type=_positive_int, default=None)
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")
@@ -184,6 +187,7 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    args.yolo_model = resolve_model_path(args.yolo_model, args.model_choice)
     if not Path(args.calibration).is_file():
         raise FileNotFoundError(args.calibration)
     if not Path(args.yolo_model).is_file():
