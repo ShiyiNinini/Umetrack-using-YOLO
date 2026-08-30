@@ -82,7 +82,7 @@ measured on the target T265 and is not claimed from tests alone.
 
 ## Repository Layout
 
-- `models/best_v4.pt` — selected YOLO OBB weights; see the model-specific
+- `models/pipeline2.pt` — selected YOLO OBB weights; see the model-specific
   [README](models/README.md) and [AGPL license](models/LICENSE-AGPL-3.0.txt).
 - `run_yolo_obb_umetrack_realtime.py` — native T265 realtime entrypoint.
 - `run_yolo_obb_umetrack_replay.py` — deterministic synchronized-video replay.
@@ -176,12 +176,8 @@ If CMake stops at the bundled pybind11 minimum-version policy, update the
 `VERSION 3.5`, then rerun the configure and build commands. Confirm that the
 T265 enumerates before starting tracking.
 
-For backward compatibility, the runtime and replay code default to the
-repository-root `best.pt`. This release intentionally bundles only
-`models/best_v4.pt`, not a root `best.pt`. Therefore, pass
-`--yolo-model models/best_v4.pt` for realtime and `--model models/best_v4.pt`
-for replay, unless you separately place your own compatible `best.pt` at the
-repository root. All public commands below pass the bundled model explicitly.
+The runtime and replay code default to the bundled `models/pipeline2.pt`.
+You can override it with `--yolo-model` (realtime) or `--model` (replay).
 
 ## Prepare T265 Calibration
 
@@ -211,7 +207,7 @@ be available first.
 conda run --no-capture-output -n umetrack \
   python run_yolo_obb_umetrack_realtime.py \
     --calibration /absolute/path/to/t265_calibration.json \
-    --yolo-model models/best_v4.pt \
+    --yolo-model models/pipeline2.pt \
     --preview
 ```
 
@@ -221,7 +217,7 @@ conda run --no-capture-output -n umetrack \
 conda run --no-capture-output -n umetrack \
   python run_yolo_obb_umetrack_realtime.py \
     --calibration /absolute/path/to/t265_calibration.json \
-    --yolo-model models/best_v4.pt \
+    --yolo-model models/pipeline2.pt \
     --preview --json-output \
     --verify-interval 30 --search-interval 10 \
   > /absolute/path/to/t265_tracking.jsonl
@@ -265,7 +261,7 @@ conda run --no-capture-output -n umetrack \
     --left-video /absolute/path/to/left.mp4 \
     --right-video /absolute/path/to/right.mp4 \
     --calibration /absolute/path/to/t265_calibration.json \
-    --model models/best_v4.pt \
+    --model models/pipeline2.pt \
     --output /absolute/path/to/t265_replay.mp4 \
     --json-output /absolute/path/to/t265_replay.jsonl
 ```

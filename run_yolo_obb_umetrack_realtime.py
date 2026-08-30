@@ -60,7 +60,7 @@ def _input_frame(frame, calibration):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibration", required=True, help="T265 stereo calibration JSON")
-    parser.add_argument("--yolo-model", default=DEFAULT_MODEL, help="Ultralytics OBB model (default: project best.pt)")
+    parser.add_argument("--yolo-model", default=DEFAULT_MODEL, help="Ultralytics OBB model (default: models/pipeline2.pt)")
     parser.add_argument("--max-frames", type=_positive_int, default=None)
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")

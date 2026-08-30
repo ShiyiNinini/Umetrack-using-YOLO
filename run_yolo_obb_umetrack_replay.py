@@ -27,7 +27,7 @@ from lib.realtime.yolo_bootstrap import associate_stereo_detections, assign_hand
 from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 
 
-DEFAULT_MODEL = str(Path(__file__).resolve().parent / "best.pt")
+DEFAULT_MODEL = str(Path(__file__).resolve().parent / "models" / "pipeline2.pt")
 
 
 def _hand_id(value: Any, *, name: str = "hand index") -> int:
