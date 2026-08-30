@@ -30,6 +30,7 @@ from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 MODEL_CHOICES = {
     "pipeline0": str(MODEL_DIR / "pipeline0.pt"),
+    "pipeline1": str(MODEL_DIR / "pipeline1.pt"),
     "pipeline2": str(MODEL_DIR / "pipeline2.pt"),
     "best_v4": str(MODEL_DIR / "best_v4.pt"),
 }
