@@ -31,6 +31,7 @@ MODEL_DIR = Path(__file__).resolve().parent / "models"
 MODEL_CHOICES = {
     "pipeline0": str(MODEL_DIR / "pipeline0.pt"),
     "pipeline2": str(MODEL_DIR / "pipeline2.pt"),
+    "best_v4": str(MODEL_DIR / "best_v4.pt"),
 }
 DEFAULT_MODEL = MODEL_CHOICES["pipeline2"]
 
