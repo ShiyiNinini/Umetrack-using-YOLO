@@ -13,6 +13,11 @@ The T265 supplies native fisheye images at `848x800` in Y8 format. Calibration
 is device-specific and must be exported from the T265 that will run the
 pipeline; it is not included in this repository.
 
+The optional realtime gesture interface is documented in
+[Real-Time Gesture Interface V1 — Team Integration Guide](docs/realtime-gesture-interface.md). It provides per-hand
+recognizer registration, temporal resets, static states and dynamic events.
+Enable it with `--gestures`; concrete gesture algorithms are not yet registered.
+
 ## System Pipeline
 
 The runtime preserves the native stereo frames and follows this flow:
@@ -228,16 +233,28 @@ conda run --no-capture-output -n umetrack \
 
 ## Controls and Overlay Identity
 
+With the preview open, the normal view keeps the YOLO detector boxes hidden so
+the periodic 10/30-frame detector pass does not flash a box. Detection and
+tracking continue unchanged. Add `--show-yolo-boxes` when a detector overlay is
+needed for debugging:
+
+```bash
+python run_yolo_obb_umetrack_realtime.py \
+  --calibration /absolute/path/to/t265_calibration.json \
+  --yolo-model models/pipeline2.pt --preview --show-yolo-boxes
+```
+
 With the preview open:
 
 - `S` saves the current preview frame.
 - `R` resets hand tracking.
 - `Q` or `Esc` exits.
 
-Overlay ownership is stable: hand index `0` is `L/0` in green, and hand index
-`1` is `R/1` in saturated pink. OBBs and landmarks are drawn only for accepted
-stereo associations owned by that hand. Raw, unassociated detections and
-hidden recovery candidates are not displayed.
+Landmarks remain visible regardless of `--show-yolo-boxes`; the flag controls
+only the detector boxes. Overlay ownership is stable: hand index `0` is `L/0`
+in green, and hand index `1` is `R/1` in saturated pink. OBBs and landmarks are
+drawn only for accepted stereo associations owned by that hand.
+Raw, unassociated detections and hidden recovery candidates are not displayed.
 
 ## JSON Diagnostics
 
@@ -270,8 +287,9 @@ conda run --no-capture-output -n umetrack \
 ```
 
 Add `--max-frames N` for a bounded replay. The left and right videos must be
-time-aligned stereo streams; replay writes an annotated side-by-side video and
-JSONL diagnostics.
+time-aligned stereo streams; replay writes a side-by-side video and JSONL
+diagnostics. The replay video hides periodic YOLO boxes by default; add
+`--show-yolo-boxes` to include them for detector diagnostics.
 
 ## Tests
 

@@ -761,6 +761,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="bundled model profile (default: pipeline2)")
     p.add_argument("--output", required=True)
     p.add_argument("--json-output", required=True)
+    p.add_argument("--show-yolo-boxes", action="store_true",
+                   help="draw YOLO OBBs in the replay video (debug overlay; disabled by default)")
     p.add_argument("--min-num-crops", type=int, default=2)
     p.add_argument("--search-interval", type=int, default=10)
     p.add_argument("--verify-interval", type=int, default=30)
@@ -851,9 +853,12 @@ def main(argv: list[str] | None = None) -> int:
                 if not writer.isOpened():
                     raise RuntimeError(f"Could not open output video {args.output}")
             result = process_frame(runtime, index, frame)
-            from lib.realtime.overlay import render_yolo_detections
-            views = render_yolo_detections([frame.left, frame.right], result.detections,
-                                           detection_frame=result.detection_ran)
+            if args.show_yolo_boxes:
+                from lib.realtime.overlay import render_yolo_detections
+                views = render_yolo_detections([frame.left, frame.right], result.detections,
+                                               detection_frame=result.detection_ran)
+            else:
+                views = [frame.left, frame.right]
             side = np.concatenate(views, axis=1)
             writer.write(_normalize_writer_frame(side))
             records.write(json.dumps(result.to_jsonable(), sort_keys=True) + "\n")

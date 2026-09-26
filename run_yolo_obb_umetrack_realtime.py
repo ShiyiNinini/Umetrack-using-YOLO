@@ -66,7 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="bundled model profile (default: pipeline2)")
     parser.add_argument("--max-frames", type=_positive_int, default=None)
     parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--show-yolo-boxes", action="store_true",
+                        help="draw YOLO OBBs on the preview (debug overlay; disabled by default)")
     parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")
+    parser.add_argument("--gestures", action="store_true",
+                        help="enable registered realtime gesture recognizers (registry is initially empty)")
     parser.add_argument("--search-interval", type=_positive_int, default=10)
     parser.add_argument("--verify-interval", type=_positive_int, default=30)
     parser.add_argument("--anomalies", type=_positive_int, default=3)
@@ -112,7 +116,7 @@ def _make_runtime(args, calibration):
     return runtime
 
 
-def _preview(frame, runtime, result, fps):
+def _preview(frame, runtime, result, fps, *, show_yolo_boxes=False):
     input_frame = _input_frame(frame, runtime.calibration)
     landmarks = {}
     for hand, pose in result.tracked_hands.items():
@@ -127,23 +131,33 @@ def _preview(frame, runtime, result, fps):
     roi_sources = {hand: ("yolo" if hand in result.seeds else "previous_pose") for hand in public_hands}
     image = make_preview_image(frame, input_frame, counts, landmark_sets=landmarks,
                                tracking_mode="yolo-obb", fps=fps)
-    # Overlay detector polygons onto the already annotated SBS image.
-    views = render_yolo_detections([frame.left, frame.right], result.detections,
-                                   detection_frame=result.detection_ran,
-                                   states=states, roi_sources=roi_sources,
-                                   associations=getattr(result, "associated_obbs", {}))
-    for offset, view in ((0, views[0]), (frame.left.shape[1], views[1])):
-        if view.ndim == 2:
-            view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
-        h, w = view.shape[:2]
-        image[:h, offset:offset + w] = np.maximum(image[:h, offset:offset + w], view)
+    if show_yolo_boxes:
+        # Overlay detector polygons only for the explicit diagnostic view. The
+        # detector still runs and supplies the tracking/ROI state either way.
+        views = render_yolo_detections([frame.left, frame.right], result.detections,
+                                       detection_frame=result.detection_ran,
+                                       states=states, roi_sources=roi_sources,
+                                       associations=getattr(result, "associated_obbs", {}))
+        for offset, view in ((0, views[0]), (frame.left.shape[1], views[1])):
+            if view.ndim == 2:
+                view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
+            h, w = view.shape[:2]
+            image[:h, offset:offset + w] = np.maximum(image[:h, offset:offset + w], view)
     return image
 
 
-def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_output=False):
+def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_output=False,
+                     show_yolo_boxes=False, gesture_engine=None, on_gesture_result=None):
     records = []
     started = time.perf_counter()
     try:
+        gesture_adapter = None
+        if gesture_engine is not None:
+            from lib.gestures.tracking_adapter import TrackingAdapter
+            gesture_adapter = TrackingAdapter()
+            gesture_engine.reset()
+        elif on_gesture_result is not None:
+            raise ValueError("on_gesture_result requires gesture_engine")
         iterator = capture.frames()
         if max_frames is not None:
             iterator = itertools.islice(iterator, max_frames)
@@ -151,12 +165,24 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
             if frame.left.shape != (800, 848) or frame.right.shape != (800, 848):
                 raise ValueError("RealSense native fisheye frames must be exactly 848x800")
             result = process_frame(runtime, index, frame)
+            gestures = None
+            if gesture_adapter is not None:
+                # StereoFrame uses capture-clock seconds, not processing FPS.
+                gesture_frame = gesture_adapter.from_result(
+                    result, timestamp_s=(frame.left_time + frame.right_time) / 2.0)
+                gestures = gesture_engine.update(gesture_frame)
+                if on_gesture_result is not None:
+                    on_gesture_result(gestures)
             if json_output:
                 record = result.to_jsonable()
+                if gestures is not None:
+                    record["gestures"] = gestures.to_jsonable()
                 records.append(record)
                 print(json.dumps(record, sort_keys=True, allow_nan=False))
             if preview:
-                image = _preview(frame, runtime, result, (index + 1) / max(time.perf_counter() - started, 1e-9))
+                image = _preview(frame, runtime, result,
+                                 (index + 1) / max(time.perf_counter() - started, 1e-9),
+                                 show_yolo_boxes=show_yolo_boxes)
                 cv2.imshow("YOLO OBB UmeTrack realtime", image)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
@@ -164,6 +190,9 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
                 if key == ord("s"):
                     cv2.imwrite("yolo_umetrack_realtime.png", image)
                 if key == ord("r"):
+                    if gesture_adapter is not None:
+                        gesture_adapter.reset()
+                        gesture_engine.reset()
                     runtime.previous_poses.clear()
                     runtime.displayable_hands.clear()
                     for name in ("projection_observations", "previous_landmarks", "suspect_hands", "force_detect_hands",
@@ -200,9 +229,14 @@ def main(argv=None) -> int:
                                          fps=args.realsense_fps, exposure_us=args.exposure_us, gain=args.gain)
         _validate_calibration(calibration, capture.calibration)
         runtime = _make_runtime(args, calibration)
+        gesture_engine = None
+        if args.gestures:
+            from lib.gestures.registry import build_gesture_engine
+            gesture_engine = build_gesture_engine()
         loop_started = True
         run_capture_loop(capture, runtime, max_frames=args.max_frames,
-                         preview=args.preview, json_output=args.json_output)
+                         preview=args.preview, json_output=args.json_output,
+                         show_yolo_boxes=args.show_yolo_boxes, gesture_engine=gesture_engine)
     except Exception:
         if capture is not None and not loop_started:
             capture.close()
