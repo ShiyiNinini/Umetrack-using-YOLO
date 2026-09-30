@@ -1,10 +1,10 @@
 """Team integration point: register recognizer factories here, not instances."""
 from .engine import GestureEngine
+from .recognizers.thumbs import ThumbsRecognizer
 
-# Example after implementation: from .recognizers.swipe import SwipeRecognizer
-# RECOGNIZER_FACTORIES = (SwipeRecognizer, ClickRecognizer, ...)
-# Empty intentionally: the interface does not pretend to recognize gestures.
-RECOGNIZER_FACTORIES = ()
+# Fresh state per hand. Append other factories here, not shared instances.
+# Default thumbs up is native left-camera -Y; thresholds remain provisional.
+RECOGNIZER_FACTORIES = (ThumbsRecognizer,)
 
 
 def build_gesture_engine() -> GestureEngine:

@@ -7,6 +7,7 @@ from numbers import Integral, Real
 import numpy as np
 
 from lib.landmark_features.geometry import FINGER_CHAINS, extract_features, unit
+from lib.landmark_features.vector import feature_names, model_input
 
 
 @dataclass(frozen=True)
@@ -81,12 +82,21 @@ class GesturePipeline:
     including invalid/missing hands, so a disappearance cannot retain a label.
     """
 
-    def __init__(self, up_world, *, coordinate_frame, config=None):
+    def __init__(self, up_world, *, coordinate_frame, config=None,
+                 input_mode="geometry12", slot_handedness=None):
         self.up_world = unit(up_world)
         if not isinstance(coordinate_frame, str) or not coordinate_frame.strip():
             raise ValueError("An explicit coordinate_frame name is required")
         self.coordinate_frame = coordinate_frame
         self.config = config or ThumbConfig()
+        feature_names(input_mode)  # Validate before processing any frames.
+        self.input_mode = input_mode
+        self.slot_handedness = dict(slot_handedness or {})
+        if any(key not in ("0", "1") or value not in ("left", "right")
+               for key, value in self.slot_handedness.items()):
+            raise ValueError("slot_handedness must map string slots 0/1 to left/right")
+        if len(set(self.slot_handedness.values())) != len(self.slot_handedness):
+            raise ValueError("Two slots cannot be configured as the same hand")
         self._states = {}
 
     def reset(self, hand_id=None):
@@ -116,6 +126,8 @@ class GesturePipeline:
         result = {
             "frame_index": frame, "timestamp_seconds": timestamp,
             "timestamp_source": timestamp_source, "hand_id": hand,
+            "handedness": self.slot_handedness.get(hand),
+            "handedness_source": "configured_slot_map" if hand in self.slot_handedness else "unknown",
             "coordinate_frame": self.coordinate_frame, "coordinate_units": "mm",
             "up_world": self.up_world.tolist(), "config": asdict(self.config),
             "tracked": item.get("tracked") is True,
@@ -124,6 +136,7 @@ class GesturePipeline:
             "valid": False, "raw_label": "invalid", "label": "invalid",
             "reason": "invalid_tracking", "features": None, "gates": {},
             "direction_cosine": None, "reset_reason": None, "stabilizing": False,
+            "model_input": None,
         }
         invalid = None
         if frame_error:
@@ -144,6 +157,7 @@ class GesturePipeline:
             result.update(reason=invalid, reset_reason=invalid)
             return result
         result["valid"] = True
+        result["model_input"] = model_input(result["features"], self.up_world, self.input_mode)
         decision = classify_features(result["features"], self.up_world, self.config)
         result.update(decision)
         previous = self._states.get(hand)

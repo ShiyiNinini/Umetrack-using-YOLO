@@ -1,0 +1,5 @@
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'docs/realtime-gesture-interface.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'lib/gestures/registry.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'lib/gestures/thumbs.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tools/classify_thumb_gestures.py', LF will be replaced by CRLF the next time Git touches it

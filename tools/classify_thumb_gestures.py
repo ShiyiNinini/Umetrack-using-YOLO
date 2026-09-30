@@ -10,6 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.gestures import GesturePipeline, ThumbConfig
+from lib.landmark_features.vector import MODES
 
 
 def build_parser():
@@ -23,6 +24,9 @@ def build_parser():
     parser.add_argument("--up", type=float, nargs=3, required=True, metavar=("X", "Y", "Z"))
     parser.add_argument("--coordinate-frame", required=True, help="Frame of the input landmarks and up vector")
     parser.add_argument("--config", type=Path, help="JSON object overriding ThumbConfig thresholds")
+    parser.add_argument("--input-mode", choices=MODES, default="geometry12")
+    parser.add_argument("--slot-handedness", choices=("unknown", "umetrack"), default="unknown",
+                        help="umetrack explicitly maps slot 0=left, 1=right; verify tracker identity first")
     return parser
 
 
@@ -31,6 +35,7 @@ SCALAR_NAMES = ["palm_scale_mm"] + [
     for suffix in ("_pip_angle_deg", "_dip_angle_deg", "_curl", "_extension_ratio")
 ] + ["thumb_angle_deg", "thumb_extension_ratio", "thumb_tip_palm_distance", "thumb_index_tip_distance"]
 CSV_FIELDS = ["frame_index", "timestamp_seconds", "timestamp_source", "hand_id",
+              "handedness", "handedness_source",
               "coordinate_frame", "coordinate_units", "feature_version", "valid",
               "lifecycle", "suspect", "pose_health_reason", "raw_label", "label", "reason",
               "reset_reason", "stabilizing", "direction_cosine"] + SCALAR_NAMES
@@ -48,7 +53,10 @@ def run(args):
         if not isinstance(overrides, dict):
             raise ValueError("Config must be a JSON object")
         config = ThumbConfig(**overrides)
-    pipeline = GesturePipeline(args.up, coordinate_frame=args.coordinate_frame, config=config)
+    pipeline = GesturePipeline(args.up, coordinate_frame=args.coordinate_frame, config=config,
+                               input_mode=args.input_mode,
+                               slot_handedness={"0": "left", "1": "right"}
+                               if args.slot_handedness == "umetrack" else None)
     count, valid, gestures = 0, 0, 0
     with args.input.open(encoding="utf-8-sig") as source:
         for path in paths[1:]:

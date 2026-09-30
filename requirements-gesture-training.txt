@@ -1,0 +1,5 @@
+# Optional training environment only. Nothing installs automatically.
+numpy
+scikit-learn
+joblib
+# For --model mlp, separately install PyTorch for CPU or your CUDA runtime.

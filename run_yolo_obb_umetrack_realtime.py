@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="draw YOLO OBBs on the preview (debug overlay; disabled by default)")
     parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")
     parser.add_argument("--gestures", action="store_true",
-                        help="enable registered realtime gesture recognizers (registry is initially empty)")
+                        help="enable registered realtime gesture recognizers (includes mathematical thumbs)")
     parser.add_argument("--search-interval", type=_positive_int, default=10)
     parser.add_argument("--verify-interval", type=_positive_int, default=30)
     parser.add_argument("--anomalies", type=_positive_int, default=3)
