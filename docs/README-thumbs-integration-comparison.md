@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-Keep the team's pulled documentation as a historical baseline, and describe our additions separately here. The baseline is incoming commit `2ec83c52b83ae0e672cd6924d8c4e13bff8dd04b` (`2ec83c5`). This comparison describes the current working files, including changes that have not been committed.
+Keep the team's pulled documentation as a historical baseline, and describe our additions separately here. The baseline is incoming commit `2ec83c52b83ae0e672cd6924d8c4e13bff8dd04b` (`2ec83c5`). This comparison originated before the merge was committed. The template-alignment follow-up is documented in [the manual review summary](thumb-template-implementation-review.md).
 
 `README.md` and `docs/realtime-gesture-interface.md` are restored to that incoming commit's contents. Their statement that the registry is empty describes the pulled baseline. **Our current working code registers thumbs when `--gestures` is enabled.** Restoring documentation does not roll back that implementation. Other incoming files and all Python code are left as they were for this documentation-only change.
 
@@ -107,7 +107,7 @@ Paths below are relative to the repository root.
 | --- | --- | --- |
 | `lib/gestures/schema.py` | Pulled framework | Shared input, proposal and result contracts |
 | `lib/gestures/tracking_adapter.py` | Pulled framework | Converts accepted tracking results into per-hand samples |
-| `lib/gestures/features.py` | Pulled framework | Shared normalization and palm motion |
+| `lib/gestures/features.py` | Pulled framework plus local helper | Shared normalization/palm motion; extract_hand_geometry delegates to the existing offline formulas |
 | `lib/gestures/engine.py` | Pulled framework | Per-hand dispatch, continuity/reset policy and proposal resolution |
 | `lib/gestures/recognizers/template.py` | Pulled framework | Template for each teammate's recognizer |
 | `lib/gestures/recognizers/thumbs.py` | Our new integration | Adapts existing thumb mathematics to `update(HandFeatures)` and `reset()` |
@@ -120,7 +120,7 @@ Paths below are relative to the repository root.
 | `tools/classify_thumb_gestures.py` | Earlier local implementation, retained | Exports per-hand features and rule predictions from tracking JSONL |
 | `lib/gestures/dataset.py`, `tools/prepare_gesture_dataset.py` | Earlier local implementation, retained | Join human annotations to features and prepare split datasets |
 | `lib/gestures/training.py`, `tools/train_gesture_model.py` | Earlier local implementation, retained | Train/evaluate SVM or MLP later |
-| `tests/test_thumbs_recognizer.py` | Our new integration tests, not yet executed | Synthetic coverage for shared-engine thumb recognition and resets |
+| `tests/test_thumbs_recognizer.py` | Our integration tests; see latest review summary for results | Synthetic coverage for shared-engine thumb recognition and resets |
 
 The offline `GesturePipeline` is not registered inside the live engine. It remains a feature-export path and has its own frame-discontinuity policy. Live frame IDs must increase but need not be consecutive; live confirmation uses elapsed time.
 
@@ -163,9 +163,15 @@ Do not treat nominal recording FPS as measured processed-frame time. Until times
 
 ## 8. Validation and Git status
 
-The integration was previously source-reviewed and syntax-checked. The new integration tests, camera pipeline and model training have not been run. This documentation-only change does not execute them or establish accuracy/latency.
+At the original documentation stage only source/syntax checks had been performed.
+The 2026-09-30 template-alignment follow-up now includes camera-free tests; see
+[the manual review summary](thumb-template-implementation-review.md) for results.
+Camera capture, trained-model deployment and real-recording accuracy remain unvalidated.
 
-The working initializer's conflict markers have been resolved, but Git still reports `AA lib/gestures/__init__.py` because the resolution has not been staged. Review and stage that resolution in VS Code before completing the merge. This documentation change does not stage files, finish the merge, commit or push.
+The earlier merge conflict is resolved: the inspected branch contains merge commit
+`ffeb798` and integration commit `378e231`, and was clean before this follow-up.
+The old instruction to stage an `AA` initializer no longer applies. This follow-up
+does not commit or push changes.
 
 ## 9. How to read the documentation now
 

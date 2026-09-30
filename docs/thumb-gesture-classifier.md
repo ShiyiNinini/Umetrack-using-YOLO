@@ -36,11 +36,11 @@ introduced. The shared engine owns validity, hand continuity and gap resets.
 | lib/gestures/registry.py | Registers the class as a factory, creating fresh state for each hand |
 | lib/landmark_features/geometry.py | One implementation of angles, curls, distances and palm-local coordinates |
 | lib/gestures/thumbs.py | ThumbConfig, stateless classify_features, and retained offline GesturePipeline |
-| lib/gestures/features.py | Team-owned translation/scale normalization and palm motion; unchanged |
+| lib/gestures/features.py | Shared normalization/palm motion plus extract_hand_geometry(HandFeatures), delegating to the existing geometry formulas |
 | lib/landmark_features/vector.py | Versioned 12/64/75-value inputs for training and future model deployment |
 | tools/classify_thumb_gestures.py | Offline feature export; does not open the camera |
 | lib/gestures/__init__.py | Combined exports resolving the add/add merge conflict |
-| tests/test_thumbs_recognizer.py | Prepared synthetic tests for the actual shared engine/recognizer connection |
+| tests/test_thumbs_recognizer.py | Synthetic tests for shared-engine recognition, resets, proposal contracts and live/offline geometry parity |
 
 The old offline GesturePipeline remains available for dataset export and existing
 callers. It is not registered inside the engine. It has its own conservative
@@ -121,10 +121,12 @@ approximation. Do not treat nominal camera FPS as measured processed-frame time.
 
 ## Validation status
 
-This integration was source-reviewed and syntax-checked only. No camera,
-inference, training or behavioural tests were run, preserving the earlier request
-not to execute the pipeline yet. The older passing tests do not certify these new
-changes. When ready to execute, run from the repository root:
+Template alignment on 2026-09-30 adds a typed update/reset contract and a shared
+geometry entry point in lib/gestures/features.py. Twelve camera-free recognizer
+tests passed in the repository using Python 3.11. Camera tracking,
+model training and real-recording accuracy remain untested. See
+[manual review summary](thumb-template-implementation-review.md) for the complete
+validation result and changes. To repeat checks from the repository root:
 
 ```powershell
 python -m unittest discover -s tests -p test_thumbs_recognizer.py -v

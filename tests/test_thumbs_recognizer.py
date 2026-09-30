@@ -5,7 +5,8 @@ import numpy as np
 from lib.gestures import GestureEngine, HandSample, TrackingFrame, ThumbConfig
 from lib.gestures.registry import build_gesture_engine
 from lib.gestures.recognizers.thumbs import ThumbsRecognizer
-from lib.landmark_features.geometry import FINGER_CHAINS
+from lib.gestures.features import extract_features, extract_hand_geometry
+from lib.landmark_features.geometry import FINGER_CHAINS, extract_features as offline_geometry
 
 
 def points(up=True, opened=False):
@@ -31,6 +32,47 @@ def frame(index, timestamp, *hands):
 
 
 class SharedThumbTests(unittest.TestCase):
+    def test_proposal_contract_reset_and_input_immutability(self):
+        recognizer = ThumbsRecognizer()
+        features = extract_features(hand(), 1.0)
+        before = features.landmarks_world_mm.copy()
+        proposal = recognizer.update(features)
+        self.assertEqual((proposal.gesture, proposal.kind, proposal.phase),
+                         ("thumbs_up", "static", "candidate"))
+        self.assertEqual(proposal.started_at_s, 1.0)
+        self.assertEqual(proposal.score, 1.0)
+        np.testing.assert_array_equal(features.landmarks_world_mm, before)
+        self.assertFalse(features.landmarks_world_mm.flags.writeable)
+        self.assertEqual(recognizer.update(extract_features(hand(), 1.12)).phase, "active")
+        recognizer.reset()
+        self.assertEqual(recognizer.update(extract_features(hand(), 1.18)).phase, "candidate")
+        self.assertIsNone(recognizer.update(extract_features(hand(p=points(opened=True)), 1.24)))
+        self.assertEqual(recognizer.update(extract_features(hand(), 1.30)).started_at_s, 1.30)
+
+    def test_shared_geometry_matches_offline_contract(self):
+        for up in (True, False):
+            features = extract_features(hand(up=up), 1.0)
+            self.assertEqual(extract_hand_geometry(features),
+                             offline_geometry(features.landmarks_world_mm))
+
+    def test_irregular_intervals_and_invalid_hand_restart_hold(self):
+        engine = build_gesture_engine()
+        for i, timestamp in enumerate((0.0, .02, .09)):
+            self.assertEqual(engine.update(frame(i, timestamp, hand())).states, ())
+        self.assertEqual(len(engine.update(frame(3, .13, hand())).states), 1)
+        invalid = HandSample(0, "left", 0, False, None)
+        self.assertEqual(engine.update(frame(4, .15, invalid)).states, ())
+        self.assertEqual(engine.update(frame(5, .20, hand())).states, ())
+        self.assertEqual(len(engine.update(frame(6, .32, hand())).states), 1)
+
+    def test_sideways_thumb_is_not_up_or_down(self):
+        p = points() - (0, 0, 500)
+        p = p @ np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+        p += (0, 0, 500)
+        engine = build_gesture_engine()
+        for i, timestamp in enumerate((0.0, .12, .24)):
+            self.assertEqual(engine.update(frame(i, timestamp, hand(p=p))).states, ())
+
     def test_registry_recognizes_both_hands_after_hold(self):
         engine = build_gesture_engine()
         for i, t in enumerate((0., .06, .12)):

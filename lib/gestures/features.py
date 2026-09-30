@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from lib.landmark_features.geometry import extract_features as _extract_geometry
 from .schema import HandFeatures, HandSample
 
 WRIST = 5
@@ -10,6 +11,19 @@ PALM = 20
 INDEX_PROXIMAL = 8
 PINKY_PROXIMAL = 17
 FINGERTIPS = (0, 1, 2, 3, 4)
+
+
+def extract_hand_geometry(features: HandFeatures) -> dict:
+    """Shared optional angles, curls, distances and palm-local coordinates.
+
+    Reuse the offline geometry implementation so feature formulas cannot drift.
+    Start from raw millimetre coordinates, not rotation-preserving normalized
+    points. This does not mutate HandFeatures or add fields to the V1 schema.
+    Degenerate geometry raises ValueError; each recognizer handles a nonmatch.
+    """
+    if not features.valid:
+        raise ValueError("cannot extract geometry from invalid hand features")
+    return _extract_geometry(features.landmarks_world_mm)
 
 
 def extract_features(

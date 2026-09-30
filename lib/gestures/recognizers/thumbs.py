@@ -1,8 +1,10 @@
 """Shared-interface adapter for the mathematical thumbs baseline."""
+from __future__ import annotations
 
 import numpy as np
 
-from lib.landmark_features.geometry import extract_features as extract_thumb_geometry, unit
+from lib.landmark_features.geometry import unit
+from ..features import extract_hand_geometry
 from ..schema import GestureProposal, HandFeatures
 from ..thumbs import ThumbConfig, classify_features
 
@@ -14,19 +16,22 @@ class ThumbsRecognizer:
     and release, and reuses the same mathematics as offline feature export.
     """
 
-    def __init__(self, up_world=(0, -1, 0), *, coordinate_frame="left_camera", config=None):
+    def __init__(
+        self, up_world=(0, -1, 0), *, coordinate_frame: str = "left_camera",
+        config: ThumbConfig | None = None,
+    ) -> None:
         self.up_world = unit(up_world)
-        if not isinstance(coordinate_frame, str) or not coordinate_frame:
+        if not isinstance(coordinate_frame, str) or not coordinate_frame.strip():
             raise ValueError("coordinate_frame must be explicit")
         self.coordinate_frame = coordinate_frame
         self.config = config or ThumbConfig()
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self._candidate = None
         self._started_at = None
 
-    def update(self, features: HandFeatures):
+    def update(self, features: HandFeatures) -> GestureProposal | None:
         if features.coordinate_frame != self.coordinate_frame:
             raise ValueError("Thumb recognizer up vector and input coordinate frame do not match")
         if not features.valid or not np.isfinite(features.timestamp_s):
@@ -35,7 +40,7 @@ class ThumbsRecognizer:
         try:
             # Shared normalized coordinates preserve rotation; our versioned model
             # inputs instead use a palm-local frame. Always start from raw points.
-            geometry = extract_thumb_geometry(features.landmarks_world_mm)
+            geometry = extract_hand_geometry(features)
             decision = classify_features(geometry, self.up_world, self.config)
         except (ValueError, TypeError, OverflowError):
             self.reset()
@@ -49,4 +54,10 @@ class ThumbsRecognizer:
             self._started_at = features.timestamp_s
         phase = "active" if features.timestamp_s - self._started_at + 1e-12 >= self.config.hold_seconds else "candidate"
         # score=1 indicates a rule match, not a calibrated probability.
-        return GestureProposal(label, "static", phase, score=1.0, started_at_s=self._started_at)
+        return GestureProposal(
+            gesture=label,
+            kind="static",
+            phase=phase,
+            score=1.0,
+            started_at_s=self._started_at,
+        )
