@@ -13,7 +13,7 @@ import math
 from numbers import Integral
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 import cv2
@@ -27,7 +27,24 @@ from lib.realtime.yolo_bootstrap import associate_stereo_detections, assign_hand
 from lib.realtime.seed_crop_pipeline import track_frame_with_seed_crops
 
 
-DEFAULT_MODEL = str(Path(__file__).resolve().parent / "best.pt")
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+MODEL_CHOICES = {
+    "pipeline0": str(MODEL_DIR / "pipeline0.pt"),
+    "pipeline1": str(MODEL_DIR / "pipeline1.pt"),
+    "pipeline2": str(MODEL_DIR / "pipeline2.pt"),
+    "best_v4": str(MODEL_DIR / "best_v4.pt"),
+}
+DEFAULT_MODEL = MODEL_CHOICES["pipeline2"]
+
+
+def resolve_model_path(explicit: Optional[str], choice: str = "pipeline2") -> str:
+    """Resolve a bundled model profile, with an explicit path taking precedence."""
+    if explicit:
+        return explicit
+    try:
+        return MODEL_CHOICES[choice]
+    except KeyError:
+        raise ValueError(f"unknown model choice: {choice}") from None
 
 
 def _hand_id(value: Any, *, name: str = "hand index") -> int:
@@ -739,9 +756,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--left-video", required=True)
     p.add_argument("--right-video", required=True)
     p.add_argument("--calibration", required=True)
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--model", default=None, help="YOLO OBB model path (overrides --model-choice)")
+    p.add_argument("--model-choice", choices=tuple(MODEL_CHOICES), default="pipeline2",
+                   help="bundled model profile (default: pipeline2)")
     p.add_argument("--output", required=True)
     p.add_argument("--json-output", required=True)
+    p.add_argument("--show-yolo-boxes", action="store_true",
+                   help="draw YOLO OBBs in the replay video (debug overlay; disabled by default)")
     p.add_argument("--min-num-crops", type=int, default=2)
     p.add_argument("--search-interval", type=int, default=10)
     p.add_argument("--verify-interval", type=int, default=30)
@@ -775,6 +796,7 @@ def _positive_int(value: Any) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    args.model = resolve_model_path(args.model, args.model_choice)
     for path, label in ((args.left_video, "left video"), (args.right_video, "right video"),
                         (args.calibration, "calibration"), (args.model, "model")):
         if not Path(path).is_file():
@@ -831,9 +853,12 @@ def main(argv: list[str] | None = None) -> int:
                 if not writer.isOpened():
                     raise RuntimeError(f"Could not open output video {args.output}")
             result = process_frame(runtime, index, frame)
-            from lib.realtime.overlay import render_yolo_detections
-            views = render_yolo_detections([frame.left, frame.right], result.detections,
-                                           detection_frame=result.detection_ran)
+            if args.show_yolo_boxes:
+                from lib.realtime.overlay import render_yolo_detections
+                views = render_yolo_detections([frame.left, frame.right], result.detections,
+                                               detection_frame=result.detection_ran)
+            else:
+                views = [frame.left, frame.right]
             side = np.concatenate(views, axis=1)
             writer.write(_normalize_writer_frame(side))
             records.write(json.dumps(result.to_jsonable(), sort_keys=True) + "\n")

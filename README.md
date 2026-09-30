@@ -13,6 +13,11 @@ The T265 supplies native fisheye images at `848x800` in Y8 format. Calibration
 is device-specific and must be exported from the T265 that will run the
 pipeline; it is not included in this repository.
 
+The optional realtime gesture interface is documented in
+[Real-Time Gesture Interface V1 — Team Integration Guide](docs/realtime-gesture-interface.md). It provides per-hand
+recognizer registration, temporal resets, static states and dynamic events.
+Enable it with `--gestures`; concrete gesture algorithms are not yet registered.
+
 ## System Pipeline
 
 The runtime preserves the native stereo frames and follows this flow:
@@ -82,7 +87,7 @@ measured on the target T265 and is not claimed from tests alone.
 
 ## Repository Layout
 
-- `models/best_v4.pt` — selected YOLO OBB weights; see the model-specific
+- `models/pipeline0.pt`, `models/pipeline1.pt`, `models/pipeline2.pt`, and `models/best_v4.pt` — switchable YOLO OBB weights; see the model-specific
   [README](models/README.md) and [AGPL license](models/LICENSE-AGPL-3.0.txt).
 - `run_yolo_obb_umetrack_realtime.py` — native T265 realtime entrypoint.
 - `run_yolo_obb_umetrack_replay.py` — deterministic synchronized-video replay.
@@ -176,12 +181,11 @@ If CMake stops at the bundled pybind11 minimum-version policy, update the
 `VERSION 3.5`, then rerun the configure and build commands. Confirm that the
 T265 enumerates before starting tracking.
 
-For backward compatibility, the runtime and replay code default to the
-repository-root `best.pt`. This release intentionally bundles only
-`models/best_v4.pt`, not a root `best.pt`. Therefore, pass
-`--yolo-model models/best_v4.pt` for realtime and `--model models/best_v4.pt`
-for replay, unless you separately place your own compatible `best.pt` at the
-repository root. All public commands below pass the bundled model explicitly.
+The runtime and replay code default to the bundled `models/pipeline2.pt`.
+Use `--model-choice pipeline0`, `--model-choice pipeline1`, `--model-choice pipeline2`, or
+`--model-choice best_v4` to switch between
+the bundled models. You can also provide a custom path with `--yolo-model`
+(realtime) or `--model` (replay); an explicit path takes precedence.
 
 ## Prepare T265 Calibration
 
@@ -211,7 +215,7 @@ be available first.
 conda run --no-capture-output -n umetrack \
   python run_yolo_obb_umetrack_realtime.py \
     --calibration /absolute/path/to/t265_calibration.json \
-    --yolo-model models/best_v4.pt \
+    --yolo-model models/pipeline2.pt \
     --preview
 ```
 
@@ -221,7 +225,7 @@ conda run --no-capture-output -n umetrack \
 conda run --no-capture-output -n umetrack \
   python run_yolo_obb_umetrack_realtime.py \
     --calibration /absolute/path/to/t265_calibration.json \
-    --yolo-model models/best_v4.pt \
+    --yolo-model models/pipeline2.pt \
     --preview --json-output \
     --verify-interval 30 --search-interval 10 \
   > /absolute/path/to/t265_tracking.jsonl
@@ -229,16 +233,28 @@ conda run --no-capture-output -n umetrack \
 
 ## Controls and Overlay Identity
 
+With the preview open, the normal view keeps the YOLO detector boxes hidden so
+the periodic 10/30-frame detector pass does not flash a box. Detection and
+tracking continue unchanged. Add `--show-yolo-boxes` when a detector overlay is
+needed for debugging:
+
+```bash
+python run_yolo_obb_umetrack_realtime.py \
+  --calibration /absolute/path/to/t265_calibration.json \
+  --yolo-model models/pipeline2.pt --preview --show-yolo-boxes
+```
+
 With the preview open:
 
 - `S` saves the current preview frame.
 - `R` resets hand tracking.
 - `Q` or `Esc` exits.
 
-Overlay ownership is stable: hand index `0` is `L/0` in green, and hand index
-`1` is `R/1` in saturated pink. OBBs and landmarks are drawn only for accepted
-stereo associations owned by that hand. Raw, unassociated detections and
-hidden recovery candidates are not displayed.
+Landmarks remain visible regardless of `--show-yolo-boxes`; the flag controls
+only the detector boxes. Overlay ownership is stable: hand index `0` is `L/0`
+in green, and hand index `1` is `R/1` in saturated pink. OBBs and landmarks are
+drawn only for accepted stereo associations owned by that hand.
+Raw, unassociated detections and hidden recovery candidates are not displayed.
 
 ## JSON Diagnostics
 
@@ -265,14 +281,15 @@ conda run --no-capture-output -n umetrack \
     --left-video /absolute/path/to/left.mp4 \
     --right-video /absolute/path/to/right.mp4 \
     --calibration /absolute/path/to/t265_calibration.json \
-    --model models/best_v4.pt \
+    --model models/pipeline2.pt \
     --output /absolute/path/to/t265_replay.mp4 \
     --json-output /absolute/path/to/t265_replay.jsonl
 ```
 
 Add `--max-frames N` for a bounded replay. The left and right videos must be
-time-aligned stereo streams; replay writes an annotated side-by-side video and
-JSONL diagnostics.
+time-aligned stereo streams; replay writes a side-by-side video and JSONL
+diagnostics. The replay video hides periodic YOLO boxes by default; add
+`--show-yolo-boxes` to include them for detector diagnostics.
 
 ## Tests
 

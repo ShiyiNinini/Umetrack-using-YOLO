@@ -8,10 +8,12 @@ class RealtimeEntrypointTests(unittest.TestCase):
     def test_parser_defaults_to_project_best_model_and_has_runtime_flags(self):
         from run_yolo_obb_umetrack_realtime import build_parser
         args = build_parser().parse_args(["--calibration", "cal.json"])
-        self.assertTrue(args.yolo_model.endswith("/best.pt"))
+        self.assertIsNone(args.yolo_model)
+        self.assertEqual(args.model_choice, "pipeline2")
         self.assertIsNone(args.max_frames)
         self.assertFalse(args.preview)
         self.assertFalse(args.json_output)
+        self.assertFalse(args.show_yolo_boxes)
 
     def test_process_frame_calls_tracker_once_and_seeds_only_absent_or_recovering(self):
         from run_yolo_obb_umetrack_realtime import process_frame
@@ -63,7 +65,7 @@ class RealtimeEntrypointTests(unittest.TestCase):
         runtime = SimpleNamespace(calibration=SimpleNamespace(cameras=[camera, camera], camera_angles=[0.0, 0.0]), hand_model=object(), coordinator=SimpleNamespace(get_state=lambda h: "tracking"))
         result = SimpleNamespace(tracked_hands={}, seeds={}, detections=[[], []], detection_ran=True)
         with patch("run_yolo_obb_umetrack_realtime.make_preview_image", return_value=np.zeros((800, 1696, 3), np.uint8)), patch("run_yolo_obb_umetrack_realtime.render_yolo_detections", return_value=[np.zeros((800,848), np.uint8), np.zeros((800,848), np.uint8)]) as render:
-            _preview(frame, runtime, result, 1.0)
+            _preview(frame, runtime, result, 1.0, show_yolo_boxes=True)
         self.assertEqual(render.call_args.kwargs["states"], {})
         self.assertEqual(render.call_args.kwargs["roi_sources"], {})
 
@@ -79,9 +81,15 @@ class RealtimeEntrypointTests(unittest.TestCase):
                                  associated_obbs=associated, detection_ran=True)
         with patch("run_yolo_obb_umetrack_realtime._input_frame", return_value=object()), \
              patch("run_yolo_obb_umetrack_realtime._landmarks_for_pose", return_value=np.zeros((21, 3))) as landmarks, \
-             patch("run_yolo_obb_umetrack_realtime.make_preview_image", return_value=np.zeros((800, 1696, 3), np.uint8)), \
+             patch("run_yolo_obb_umetrack_realtime.make_preview_image", return_value=np.zeros((800, 1696, 3), np.uint8)) as preview, \
              patch("run_yolo_obb_umetrack_realtime.render_yolo_detections", return_value=[np.zeros((800,848), np.uint8), np.zeros((800,848), np.uint8)]) as render:
-            _preview(frame, runtime, result, 1.0)
+            image = _preview(frame, runtime, result, 1.0)
+            render.assert_not_called()
+            self.assertIs(image, preview.return_value)
+            self.assertEqual(set(preview.call_args.kwargs["landmark_sets"]), {0, 1})
+            self.assertEqual(landmarks.call_count, 2)
+            landmarks.reset_mock()
+            _preview(frame, runtime, result, 1.0, show_yolo_boxes=True)
         self.assertEqual(render.call_args.kwargs["associations"], associated)
         self.assertEqual(render.call_args.kwargs["states"], {0: "tracking", 1: "tracking"})
         self.assertEqual(landmarks.call_count, 2)
