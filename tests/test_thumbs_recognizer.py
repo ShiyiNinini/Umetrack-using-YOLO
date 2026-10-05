@@ -16,7 +16,7 @@ def points(up=True, opened=False):
         p[b] = p[a] + (0, 25, 0)
         p[c] = p[b] + ((0, 20, 0) if opened else (0, 0, -20))
         p[tip] = p[c] + ((0, 20, 0) if opened else (0, -20, 0))
-    p[6], p[7], p[0], p[20] = (40, 20, 0), (40, 55, 0), (40, 90, 0), (0, 40, 0)
+    p[6], p[7], p[0], p[20] = (70, 20, 0), (70, 55, 0), (70, 90, 0), (0, 40, 0)
     if up:
         p = p @ np.diag([-1, -1, 1])
     return p + (0, 0, 500)
@@ -32,6 +32,86 @@ def frame(index, timestamp, *hands):
 
 
 class SharedThumbTests(unittest.TestCase):
+    def test_down_fallback_without_projected_knuckle_reference(self):
+        from lib.gestures.thumb_math import classify_thumb_pose
+        def fallback_pose(q):
+            p = points(up=False)
+            p[6] = [150, 20, 500]
+            direction = np.array([np.sqrt(1-q*q), -q, 0])
+            p[7], p[0] = p[6]+35*direction, p[6]+70*direction
+            return p
+        for q, expected in ((-.56, "thumbs_down"), (-.54, "other"), (0., "other"), (.54, "other")):
+            d = classify_thumb_pose(fallback_pose(q))
+            self.assertIsNone(d["relative_down_angle_deg"])
+            self.assertEqual(d["raw_label"], expected)
+        p = fallback_pose(-.6)
+        self.assertEqual(classify_thumb_pose(p)["direction_path"], "down_3d_fallback")
+        rec = ThumbsRecognizer()
+        self.assertEqual(rec.update(extract_features(hand(p=p), 0.)).phase, "candidate")
+        self.assertEqual(rec.update(extract_features(hand(p=p), .12)).phase, "active")
+        self.assertIsNone(rec.update(extract_features(hand(p=fallback_pose(-.54)), .18)))
+        p[0] = p[9]
+        self.assertEqual(classify_thumb_pose(p)["raw_label"], "other")
+
+    def test_relative_knuckle_direction_projection(self):
+        from lib.gestures.thumb_math import relative_down_direction, classify_thumb_pose
+        p = points(up=False)
+        # Turn fist's forward direction toward camera +X, then direct thumb
+        # 45 degrees downward from it. Curl is unchanged by whole-hand rotation.
+        rot = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+        p = (p - [0, 0, 500]) @ rot + [0, 0, 500]
+        p[[6, 7, 0], 1] += 120  # Keep thumb clear of index skeleton.
+        v = np.array([1., 1., 0.]) / np.sqrt(2)
+        p[7] = p[6] + 35*v
+        p[0] = p[6] + 70*v
+        self.assertAlmostEqual(relative_down_direction(p), -45)
+        self.assertAlmostEqual(relative_down_direction(p * [-1, 1, 1]), -45)
+        self.assertAlmostEqual(relative_down_direction(p * 3 + [200, -20, 60]), -45)
+        # Use a milder down angle that fails the old 3D direction threshold.
+        v = np.array([np.cos(np.radians(35)), np.sin(np.radians(35)), 0])
+        p[7], p[0] = p[6] + 35*v, p[6] + 70*v
+        d = classify_thumb_pose(p)
+        self.assertTrue(d["relative_down_match"])
+        self.assertEqual(d["raw_label"], "thumbs_down")
+        p[0] = p[9]
+        self.assertEqual(classify_thumb_pose(p)["raw_label"], "other")
+        # Exactly alongside the knuckles and camera-up do not use new path.
+        for v in ([1, 0, 0], [1, -1, 0]):
+            p[0] = p[6] + 70*np.asarray(v)
+            self.assertFalse(classify_thumb_pose(p)["relative_down_match"])
+        self.assertIsNone(relative_down_direction(points(up=False)))
+
+    def test_normalization_bent_thumb_and_index_contact(self):
+        from lib.gestures.thumb_math import classify_thumb_pose
+        p = points(up=False)
+        p[0] += [25, -15, 0]  # Bent joint, thumb still separate from fist.
+        d = classify_thumb_pose(p)
+        self.assertLess(d["thumb_angle_deg"], 150)
+        self.assertEqual(d["raw_label"], "thumbs_down")
+        for altered in (p * 3 + [100, -50, 80], p * [-1, 1, 1]):
+            other = classify_thumb_pose(altered)
+            self.assertEqual(other["raw_label"], d["raw_label"])
+            self.assertAlmostEqual(other["index_clearance"], d["index_clearance"])
+        p[0] = p[9]
+        self.assertFalse(classify_thumb_pose(p)["gates"]["thumb_index_clearance"])
+
+    def test_direction_hysteresis_only_after_activation(self):
+        p = points() - [0, 0, 500]
+        # Proper rotation preserves shape but changes camera-relative direction.
+        def tilted(q):
+            angle = np.arccos(q)
+            c, s = np.cos(angle), np.sin(angle)
+            return p @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) + [0, 0, 500]
+        rec = ThumbsRecognizer()
+        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.65)), 0)))
+        self.assertEqual(rec.update(extract_features(hand(), .1)).phase, "candidate")
+        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.65)), .15)))
+        rec.update(extract_features(hand(), .2))
+        self.assertEqual(rec.update(extract_features(hand(), .32)).phase, "active")
+        self.assertEqual(rec.update(extract_features(hand(p=tilted(.65)), .36)).phase, "active")
+        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.59)), .4)))
+        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.65)), .44)))
+
     def test_proposal_contract_reset_and_input_immutability(self):
         recognizer = ThumbsRecognizer()
         features = extract_features(hand(), 1.0)
