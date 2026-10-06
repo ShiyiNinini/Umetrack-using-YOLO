@@ -1,10 +1,9 @@
 """Team integration point: register recognizer factories here, not instances."""
 from .engine import GestureEngine
+from .recognizers.single_click import SingleClickRecognizer
 
-# Example after implementation: from .recognizers.swipe import SwipeRecognizer
-# RECOGNIZER_FACTORIES = (SwipeRecognizer, ClickRecognizer, ...)
-# Empty intentionally: the interface does not pretend to recognize gestures.
-RECOGNIZER_FACTORIES = ()
+# Add further factories as they are implemented, e.g. SwipeRecognizer, ThumbsUpRecognizer.
+RECOGNIZER_FACTORIES = (SingleClickRecognizer,)
 
 
 def build_gesture_engine() -> GestureEngine:
