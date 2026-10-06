@@ -164,7 +164,13 @@ class NumberRecognizer:
  
     def update(self, features: HandFeatures) -> GestureProposal | None:
         now = features.timestamp_s
-        decision = classify_number(features.landmarks_world_mm, self.config)
+        try:
+            decision = classify_number(features.landmarks_world_mm, self.config)
+        except (ValueError, TypeError, OverflowError):
+            # A collapsed tracked finger is a nonmatch, not a pipeline failure.
+            self.reset()
+            self.last_decision = {"gesture": None, "reason": "invalid_geometry"}
+            return None
         self.last_decision = decision
         gesture = decision["gesture"]
  
