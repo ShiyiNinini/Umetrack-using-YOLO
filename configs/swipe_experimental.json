@@ -1,0 +1,29 @@
+{
+  "right_axis_camera": [
+    1.0,
+    0.0,
+    0.0
+  ],
+  "up_axis_camera": [
+    0.0,
+    -1.0,
+    0.0
+  ],
+  "smoothing_tau_s": 0.05,
+  "velocity_window_s": 0.1,
+  "stable_speed_mm_s": 100.0,
+  "stable_duration_s": 0.15,
+  "start_speed_mm_s": 180.0,
+  "start_hold_s": 0.04,
+  "min_displacement_mm": 70.0,
+  "min_average_speed_mm_s": 150.0,
+  "min_duration_s": 0.12,
+  "max_duration_s": 0.8,
+  "max_vertical_ratio": 0.55,
+  "max_depth_ratio": 0.75,
+  "min_direction_consistency": 0.8,
+  "reversal_tolerance_mm": 20.0,
+  "cooldown_s": 0.4,
+  "max_gap_s": 0.25,
+  "max_step_mm": 150.0
+}

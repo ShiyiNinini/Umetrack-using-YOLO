@@ -7,5 +7,10 @@ from .engine import GestureEngine
 RECOGNIZER_FACTORIES = ()
 
 
-def build_gesture_engine() -> GestureEngine:
-    return GestureEngine(recognizer_factories=RECOGNIZER_FACTORIES)
+def build_gesture_engine(*, swipe_config=None) -> GestureEngine:
+    factories = RECOGNIZER_FACTORIES
+    if swipe_config is not None:
+        from .recognizers.swipe import SwipeRecognizer
+        factories = factories + (lambda: SwipeRecognizer(swipe_config),)
+    return GestureEngine(recognizer_factories=factories,
+                         max_gap_s=swipe_config.max_gap_s if swipe_config is not None else 0.25)
