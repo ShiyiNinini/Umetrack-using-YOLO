@@ -280,9 +280,10 @@ class Step5Rules(unittest.TestCase):
 
     def test_thumb_index_middle_three(self):
         hand = dict(index=E, middle=E, ring=C, pinky=C, thumb="extended")
-        self.assertEqual(number_of(**hand), "number_3")
-        no_variant = classify_number(synthetic_hand(**hand), NumberConfig(allow_thumb_three=False))
-        self.assertIsNone(no_variant["gesture"])
+        # Off by default: a "2" whose hidden thumb is misread as out must never become "3".
+        self.assertIsNone(number_of(**hand))
+        variant = classify_number(synthetic_hand(**hand), NumberConfig(allow_thumb_three=True))
+        self.assertEqual(variant["gesture"], "number_3")
 
     def test_thumb_out_blocks_one_and_two(self):
         # "L" / gun shape (thumb + index) is not number_1

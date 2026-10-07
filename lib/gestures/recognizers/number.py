@@ -15,7 +15,9 @@ How it decides:
      number_1 = index (thumb in)
      number_2 = index + middle (thumb in)
      number_3 = index + middle + ring (thumb in)
-              or thumb + index + middle
+              or thumb + index + middle (only if allow_thumb_three=True; off by default
+              because from the back of the hand a hidden thumb is often misread as out,
+              which turned a real "2" into "3")
    Anything else -> None.
 
 Thresholds are set in NumberConfig. They are provisional and should be
@@ -52,7 +54,7 @@ class NumberConfig:
     max_curled_ratio: float = 0.80
     min_thumb_angle_deg: float = 150.0
     min_thumb_palm_distance: float = 0.80
-    allow_thumb_three: bool = True 
+    allow_thumb_three: bool = False  # see module docstring: misread thumb turns "2" into "3"
 
     def __post_init__(self):
         for key, value in asdict(self).items():
@@ -164,7 +166,13 @@ class NumberRecognizer:
  
     def update(self, features: HandFeatures) -> GestureProposal | None:
         now = features.timestamp_s
-        decision = classify_number(features.landmarks_world_mm, self.config)
+        try:
+            decision = classify_number(features.landmarks_world_mm, self.config)
+        except (ValueError, TypeError, OverflowError):
+            # A collapsed tracked finger is a nonmatch, not a pipeline failure.
+            self.reset()
+            self.last_decision = {"gesture": None, "reason": "invalid_geometry"}
+            return None
         self.last_decision = decision
         gesture = decision["gesture"]
  

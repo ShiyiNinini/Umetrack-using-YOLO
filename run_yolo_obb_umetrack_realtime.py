@@ -70,7 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="draw YOLO OBBs on the preview (debug overlay; disabled by default)")
     parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")
     parser.add_argument("--gestures", action="store_true",
-                        help="enable registered realtime gesture recognizers (registry is initially empty)")
+                        help="enable registered realtime gesture recognizers (includes mathematical thumbs)")
+    parser.add_argument("--swipe", action="store_true",
+                        help="enable experimental head-stationary swipe recognition; implies --gestures")
+    parser.add_argument("--swipe-config", default=None,
+                        help="SwipeConfig JSON; requires --swipe (default assumes camera +X is user right)")
     parser.add_argument("--search-interval", type=_positive_int, default=10)
     parser.add_argument("--verify-interval", type=_positive_int, default=30)
     parser.add_argument("--anomalies", type=_positive_int, default=3)
@@ -216,6 +220,12 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.swipe_config and not args.swipe:
+        raise ValueError("swipe configuration options require --swipe")
+    swipe_config = None
+    if args.swipe:
+        from lib.gestures.recognizers.swipe import SwipeConfig
+        swipe_config = SwipeConfig.load(args.swipe_config)
     args.yolo_model = resolve_model_path(args.yolo_model, args.model_choice)
     if not Path(args.calibration).is_file():
         raise FileNotFoundError(args.calibration)
@@ -230,9 +240,9 @@ def main(argv=None) -> int:
         _validate_calibration(calibration, capture.calibration)
         runtime = _make_runtime(args, calibration)
         gesture_engine = None
-        if args.gestures:
+        if args.gestures or args.swipe:
             from lib.gestures.registry import build_gesture_engine
-            gesture_engine = build_gesture_engine()
+            gesture_engine = build_gesture_engine(swipe_config=swipe_config)
         loop_started = True
         run_capture_loop(capture, runtime, max_frames=args.max_frames,
                          preview=args.preview, json_output=args.json_output,

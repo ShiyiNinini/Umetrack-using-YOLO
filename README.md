@@ -340,3 +340,70 @@ The bundled YOLO model has separate AGPL terms in
 [`models/LICENSE-AGPL-3.0.txt`](models/LICENSE-AGPL-3.0.txt) and its
 [model README](models/README.md). Before loading untrusted PyTorch model
 files, review the official [PyTorch security guidance](https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models).
+
+## Experimental first-person swipe recognition
+
+`--swipe` enables a per-hand `WAIT_STABLE -> READY -> MOVING -> COOLDOWN`
+recognizer and implies `--gestures`. It uses UmeTrack palm landmark 20 in mm,
+actual capture-clock time in live mode, time-aware smoothing, displacement,
+speed, direction consistency, and vertical/depth excursion limits. Tracking
+loss, segment changes, long gaps and large position jumps reset history.
+After cooldown the hand must stabilize before another action can trigger.
+A fast return immediately after a swipe is suppressed; a return after a long
+pause may be indistinguishable from an intentional opposite swipe.
+
+The head is assumed stationary. Defaults assume native camera +X points to
+the wearer's right and -Y points up. This is an unverified installation
+assumption, independent of hand identity or preview mirroring. Set
+`right_axis_camera` and `up_axis_camera` in `configs/swipe_experimental.json`
+to orthogonal unit vectors for the actual mounting. For a reversed horizontal
+axis use `[-1, 0, 0]` as `right_axis_camera`. Mapping occurs once inside the
+recognizer via `lib/gestures/coordinates.py`; the shared raw features are not
+changed. There is no head-motion compensation.
+
+From the repository root, keep your existing calibration and detector model:
+
+```bash
+conda run --no-capture-output -n umetrack \
+  python -u run_yolo_obb_umetrack_realtime.py \
+  --calibration /absolute/path/to/t265_calibration.json \
+  --model-choice pipeline2 \
+  --preview --json-output --swipe \
+  --swipe-config configs/swipe_experimental.json \
+  > swipe_live_new.jsonl 2> swipe_live_new.log
+```
+
+Use a fresh output name: shell `>` overwrites existing files. Completed events
+appear in `gestures.events`; capture-clock time is `gestures.timestamp_s`.
+The rule score is not a calibrated probability. The command does not record
+video. Enabling `--gestures` alone retains the existing registry behavior;
+swipe must be explicitly enabled. Thresholds are experimental defaults, not
+fitted or validated against labeled T265 swipes.
+
+Offline replay of diagnostic JSONL uses the same recognizer:
+
+```bash
+conda run --no-capture-output -n umetrack \
+  python tools/replay_swipe.py \
+  --input /absolute/path/to/swipe_tracking_003.jsonl \
+  --config configs/swipe_experimental.json \
+  --assume-fps 15 \
+  --output-dir /absolute/path/to/new_swipe_replay
+```
+
+Omit `--assume-fps` when records contain top-level `timestamp_s` or
+`gestures.timestamp_s`. Missing timestamps require explicit estimated timing;
+partially missing timestamps are rejected, and recorded timestamps cannot be
+overridden. Frame-index gaps are retained in the estimated timeline. Never
+attach timestamps from another recording. Here 15 FPS is only a reference
+scenario, not a measured capture rate; compare 10/15/30 FPS to inspect
+sensitivity. Real-time operation always uses the capture time, not this option.
+
+Outputs are `frame_results.jsonl` (state and features for debugging),
+`events.jsonl` (candidate completion events with source frame indices), and
+`summary.json` (timing mode, input hash, config and limitations). Existing
+output directories are refused. Estimated event times and durations must not
+be reported as measured latency or ground truth. Unsignaled tracker identity
+switches can still cause false events; a rule-based recognizer cannot repair
+those identities. No recognition accuracy is available without independent
+labels. Reset/validation and motion unit tests use synthetic trajectories.

@@ -1,3 +1,7 @@
 **/__pycache__
 tmp
 .worktrees/
+stability_results/
+*.jsonl
+t265_calibration*.json
+.DS_Store
