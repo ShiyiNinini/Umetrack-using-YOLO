@@ -344,7 +344,7 @@ files, review the official [PyTorch security guidance](https://github.com/pytorc
 ## Experimental first-person swipe recognition
 
 `--swipe` enables a per-hand `WAIT_STABLE -> READY -> MOVING -> COOLDOWN`
-recognizer and implies `--gestures`. It uses UmeTrack palm landmark 20 in mm,
+recognizer and implies `--gestures`. It uses UmeTrack landmarks 5, 20, 8, 17 and 11 in mm by default,
 actual capture-clock time in live mode, time-aware smoothing, displacement,
 speed, direction consistency, and vertical/depth excursion limits. Tracking
 loss, segment changes, long gaps and large position jumps reset history.
@@ -407,3 +407,50 @@ be reported as measured latency or ground truth. Unsignaled tracker identity
 switches can still cause false events; a rule-based recognizer cannot repair
 those identities. No recognition accuracy is available without independent
 labels. Reset/validation and motion unit tests use synthetic trajectories.
+
+### Switch palm-only versus five-point motion
+
+On branch `shiyi_gesture_5`, the default `motion_mode` is `median5`.
+`--swipe` therefore enables the five-point estimator. The landmark-20 baseline
+remains selectable for comparison using `palm20`. Override the config on the CLI:
+
+- Live: `--swipe --swipe-motion-mode palm20` or
+  `--swipe --swipe-motion-mode median5`.
+- Replay: `--motion-mode palm20` or `--motion-mode median5`.
+
+`median5` uses IDs **5, 20, 8, 17, 11**. Each point is mapped to user axes and
+smoothed with the same time-aware EMA. For velocity, take each point's displacement
+from its corresponding point at the velocity-window start, then take the
+coordinate-wise median. Candidate displacement similarly uses a fixed candidate
+start frame. This is not a median of absolute point positions and not an
+accumulation of frame-to-frame medians. All thresholds and state transitions are
+shared. The step-jump check uses the selected motion estimate. Both modes record
+five-point quality diagnostics, but these do not introduce additional rejection
+conditions. The hand's own index-to-pinky axis never defines swipe left/right.
+
+Run both modes on identical data and configuration with one command:
+
+```bash
+conda run --no-capture-output -n umetrack \
+  python tools/compare_swipe_modes.py \
+  --input /absolute/path/to/swipe_tracking_003.jsonl \
+  --config configs/swipe_experimental.json \
+  --assume-fps 15 \
+  --output-dir /absolute/path/to/new_ab_comparison
+```
+
+As above, omit `--assume-fps` when measured timestamps exist. The output folder
+must be new. Each mode has separate frame results, events, and a summary;
+`comparison.json` records exact-frame differences and condition/state counts.
+A shifted trigger may represent the same action, so exact-frame differences
+are not counts of added/lost gestures. Condition counts are hand-frames, not
+rejected action counts. More events alone do not establish improvement.
+
+`frame_results.jsonl` includes `blocked_by` (unsatisfied conditions),
+`window_quality` and, during candidates, `candidate_quality`. Quality records
+contain the five displacements in the order above, median displacement,
+median/max displacement residual in mm, and index-to-pinky axis angle change.
+This angle is a partial orientation diagnostic, not full wrist rotation or head
+motion. Missing/invalid tracking resets the state through the existing engine;
+there is no interpolation across these gaps. Correlated model errors and
+unsignaled identity changes remain limitations of both methods.

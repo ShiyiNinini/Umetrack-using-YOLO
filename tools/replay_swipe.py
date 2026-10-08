@@ -2,7 +2,7 @@
 """Replay saved tracking diagnostics; estimated time requires explicit opt-in."""
 from __future__ import annotations
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import math
@@ -44,8 +44,11 @@ def main(argv=None):
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--assume-fps', type=float)
+    parser.add_argument('--motion-mode', choices=('palm20', 'median5'))
     args = parser.parse_args(argv)
     config = SwipeConfig.load(args.config)
+    if args.motion_mode:
+        config = replace(config, motion_mode=args.motion_mode)
     records = [json.loads(line) for line in args.input.read_text().splitlines() if line.strip()]
     times, mode = resolve_times(records, args.assume_fps)
     args.output_dir.mkdir(parents=True, exist_ok=False)

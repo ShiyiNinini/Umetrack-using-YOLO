@@ -25,5 +25,6 @@
   "reversal_tolerance_mm": 20.0,
   "cooldown_s": 0.4,
   "max_gap_s": 0.25,
-  "max_step_mm": 150.0
+  "max_step_mm": 150.0,
+  "motion_mode": "median5"
 }

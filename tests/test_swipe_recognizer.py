@@ -113,3 +113,57 @@ class SwipeTests(unittest.TestCase):
         with self.assertRaises(ValueError):resolve_times(r,15)
         r[1]['gestures']={}
         with self.assertRaises(ValueError):resolve_times(r,15)
+
+
+class MultiPointTests(unittest.TestCase):
+    def test_five_point_branch_default(self):
+        self.assertEqual(SwipeConfig().motion_mode, "median5")
+        self.assertEqual(SwipeConfig.load("configs/swipe_experimental.json").motion_mode, "median5")
+
+    def test_rigid_translation_matches_palm_for_all_hands_directions_rates(self):
+        for fps in (10,15,30,60):
+            for sign in (-1,1):
+                a=run_motion((sign,0,0),fps=fps,two_hands=True,config=replace(SwipeConfig(),motion_mode="palm20"))
+                b=run_motion((sign,0,0),fps=fps,two_hands=True,config=replace(SwipeConfig(),motion_mode='median5'))
+                self.assertEqual(a,b)
+
+    def test_median_is_of_displacements_not_positions(self):
+        from lib.gestures.recognizers.swipe import motion_delta
+        a=np.zeros((5,3));a[:,0]=[0,10,20,30,40]
+        b=a.copy();b[:,0]+=[100,0,0,0,0]
+        np.testing.assert_allclose(motion_delta(b,a,'median5'),[0,0,0])
+        self.assertNotEqual(float(np.median(b[:,0])-np.median(a[:,0])),0)
+
+    def test_single_palm_drift_rejected_by_median_only(self):
+        results={}
+        for mode in ('palm20','median5'):
+            engine=GestureEngine((lambda:SwipeRecognizer(replace(SwipeConfig(),motion_mode=mode)),))
+            events=[]
+            for i in range(70):
+                h=sample([0,0,0]);points=h.landmarks_world_mm.copy()
+                points[20,0]+=min(max(i/30-.5,0)*400,160)
+                hand=HandSample(0,'left',0,True,points)
+                events.extend(engine.update(TrackingFrame(i,i/30,(hand,))).events)
+            results[mode]=events
+        self.assertEqual(len(results['palm20']),1)
+        self.assertEqual(results['median5'],[])
+
+    def test_median_reset_on_tracking_loss(self):
+        e=GestureEngine((lambda:SwipeRecognizer(replace(SwipeConfig(),motion_mode='median5')),))
+        events=[]
+        for i in range(40):
+            events.extend(e.update(TrackingFrame(i,i/30,(sample([max(i-15,0)*10,0,0],valid=i!=19),))).events)
+        self.assertEqual(events,[])
+
+    def test_quality_metrics_rotation_and_outlier(self):
+        from lib.gestures.recognizers.swipe import motion_quality
+        p=np.array([[0,0,0],[0,10,0],[30,0,0],[-30,0,0],[0,20,0]],float)
+        q=p.copy();q[1,0]+=50
+        d=motion_quality(q,p)
+        self.assertEqual(d['displacement_residual_max_mm'],50)
+        self.assertEqual(d['palm_axis_change_deg'],0)
+        rotated=p @ np.array([[0,1,0],[-1,0,0],[0,0,1]])
+        self.assertAlmostEqual(motion_quality(rotated,p)['palm_axis_change_deg'],90)
+
+    def test_mode_validation(self):
+        with self.assertRaises(ValueError):SwipeConfig(motion_mode='unknown')
