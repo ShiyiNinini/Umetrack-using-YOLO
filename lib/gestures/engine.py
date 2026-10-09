@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import Protocol
 
 import numpy as np
@@ -22,11 +23,18 @@ RecognizerFactory = Callable[[], GestureRecognizer]
 
 
 class GestureEngine:
-    def __init__(self, recognizer_factories: Iterable[RecognizerFactory] = (), max_gap_s: float = 0.25):
+    def __init__(self, recognizer_factories: Iterable[RecognizerFactory] = (), max_gap_s: float = 0.25,
+                 bridge_s: float = 0.0):
         if not np.isfinite(max_gap_s) or max_gap_s <= 0:
             raise ValueError("max_gap_s must be positive and finite")
+        if not np.isfinite(bridge_s) or bridge_s < 0:
+            raise ValueError("bridge_s must be zero or positive and finite")
         self._factories = tuple(recognizer_factories)
         self.max_gap_s = float(max_gap_s)
+        # Invalid frames within bridge_s of the last valid one are skipped instead of resetting
+        # the hand, so a brief tracking dropout mid-gesture does not discard its state.
+        self.bridge_s = float(bridge_s)
+        self._segment_alias: dict[int, tuple[int, int]] = {}
         self._recognizers: dict[int, tuple[GestureRecognizer, ...]] = {}
         self._previous: dict[int, HandFeatures] = {}
         self._last_phase: dict[tuple[int, int], tuple[str, str]] = {}
@@ -42,6 +50,7 @@ class GestureEngine:
                 recognizer.reset()
         self._recognizers.clear()
         self._previous.clear()
+        self._segment_alias.clear()
         self._last_phase.clear()
         self._last_timestamp = None
         self._last_frame_id = None
@@ -52,6 +61,7 @@ class GestureEngine:
         for recognizer in self._recognizers.pop(hand_id, ()):
             recognizer.reset()
         self._previous.pop(hand_id, None)
+        self._segment_alias.pop(hand_id, None)
         for key in tuple(self._last_phase):
             if key[0] == hand_id:
                 del self._last_phase[key]
@@ -88,10 +98,19 @@ class GestureEngine:
             if sample.hand_id in seen:
                 raise ValueError(f"duplicate hand_id in frame: {sample.hand_id}")
             seen.add(sample.hand_id)
-            if not sample.valid or sample.landmarks_world_mm is None:
-                self._reset_hand(sample.hand_id)
-                continue
             previous = self._previous.get(sample.hand_id)
+            bridged = previous is not None and frame.timestamp_s - previous.timestamp_s <= self.bridge_s
+            if not sample.valid or sample.landmarks_world_mm is None:
+                if not bridged:
+                    self._reset_hand(sample.hand_id)
+                continue
+            # The adapter starts a new segment after any dropout; a bridged dropout keeps the old one.
+            alias = self._segment_alias.get(sample.hand_id)
+            if alias is not None and sample.segment_id == alias[0]:
+                sample = replace(sample, segment_id=alias[1])
+            elif bridged and previous.segment_id != sample.segment_id:
+                self._segment_alias[sample.hand_id] = (sample.segment_id, previous.segment_id)
+                sample = replace(sample, segment_id=previous.segment_id)
             if previous is not None and (previous.segment_id != sample.segment_id
                                          or previous.handedness != sample.handedness
                                          or frame.timestamp_s - previous.timestamp_s > self.max_gap_s):

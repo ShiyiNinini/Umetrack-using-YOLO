@@ -12,6 +12,7 @@ from ..schema import GestureProposal
 
 @dataclass(frozen=True)
 class SwipeConfig:
+    motion_mode: str = "median5"
     right_axis_camera: tuple = (1.0, 0.0, 0.0)
     up_axis_camera: tuple = (0.0, -1.0, 0.0)
     smoothing_tau_s: float = 0.05
@@ -31,11 +32,20 @@ class SwipeConfig:
     cooldown_s: float = 0.4
     max_gap_s: float = 0.25
     max_step_mm: float = 150.0
+    # Applied by the swipe engine (lib/gestures/registry.py), not the recognizer; 0 disables.
+    dropout_bridge_s: float = 0.0       # tracking dropouts this short keep the swipe state
+    return_suppression_s: float = 0.0   # ignore an opposite swipe this soon after a swipe
 
     def __post_init__(self):
+        if self.motion_mode not in ("palm20", "median5"):
+            raise ValueError("motion_mode must be palm20 or median5")
         camera_to_user(np.zeros(3), self.right_axis_camera, self.up_axis_camera)
         for key, value in asdict(self).items():
-            if key.endswith('_camera'):
+            if key.endswith('_camera') or key == 'motion_mode':
+                continue
+            if key in ('dropout_bridge_s', 'return_suppression_s'):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f'{key} must be zero or positive and finite')
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{key} must be positive and finite')
@@ -51,6 +61,29 @@ class SwipeConfig:
     @classmethod
     def load(cls, path):
         return cls(**json.loads(Path(path).read_text())) if path else cls()
+
+
+MOTION_IDS = (5, 20, 8, 17, 11)
+
+
+def motion_delta(current, reference, mode):
+    """Reduce corresponding-point displacements, never subtract median positions."""
+    displacements = current-reference
+    return displacements[1] if mode == 'palm20' else np.median(displacements, axis=0)
+
+
+def motion_quality(current, reference):
+    displacements = current-reference
+    median = np.median(displacements, axis=0)
+    residual = np.linalg.norm(displacements-median, axis=1)
+    a, b = reference[2]-reference[3], current[2]-current[3]
+    scale = np.linalg.norm(a)*np.linalg.norm(b)
+    angle = None if scale <= 1e-9 else float(np.degrees(np.arccos(np.clip(np.dot(a,b)/scale,-1,1))))
+    return {'point_displacements_mm': displacements.tolist(),
+            'median_displacement_mm': median.tolist(),
+            'displacement_residual_median_mm': float(np.median(residual)),
+            'displacement_residual_max_mm': float(np.max(residual)),
+            'palm_axis_change_deg': angle}
 
 
 class SwipeRecognizer:
@@ -86,7 +119,8 @@ class SwipeRecognizer:
         if f.coordinate_frame != 'left_camera':
             raise ValueError('SwipeRecognizer expects left_camera input; mapping is applied once internally')
         t = float(f.timestamp_s)
-        p = camera_to_user(f.palm_position_world_mm, c.right_axis_camera, c.up_axis_camera)
+        p = np.array([camera_to_user(f.landmarks_world_mm[i], c.right_axis_camera, c.up_axis_camera)
+                      for i in MOTION_IDS])
         if not math.isfinite(t) or not np.isfinite(p).all():
             self.reset()
             return None
@@ -94,7 +128,7 @@ class SwipeRecognizer:
         if self.last_time is not None:
             dt = t-self.last_time
             if (identity != self.identity or dt <= 0 or dt > c.max_gap_s
-                    or np.linalg.norm((p-self.last_raw)) > c.max_step_mm):
+                    or np.linalg.norm(motion_delta(p, self.last_raw, c.motion_mode)) > c.max_step_mm):
                 self.reset()
                 self.reason = 'discontinuity'
         if self.last_time is None:
@@ -110,10 +144,11 @@ class SwipeRecognizer:
         while len(self.history) > 2 and self.history[1][0] <= t-c.velocity_window_s:
             self.history.popleft()
         old_t, old_p = self.history[0]
-        velocity = (self.smooth-old_p)/(t-old_t)
+        velocity = motion_delta(self.smooth, old_p, c.motion_mode)/(t-old_t)
         speed = float(np.linalg.norm(velocity))
         vx = float(velocity[0])
-        self.metrics = {'vx_mm_s': vx, 'speed_mm_s': speed, 'blocked_by': []}
+        self.metrics = {'motion_mode': c.motion_mode, 'vx_mm_s': vx, 'speed_mm_s': speed,
+                        'window_quality': motion_quality(self.smooth, old_p), 'blocked_by': []}
         if self.state == 'COOLDOWN':
             self.metrics['blocked_by'] = ['cooldown']
             if t >= self.cooldown_until:
@@ -143,17 +178,17 @@ class SwipeRecognizer:
                 self.metrics['blocked_by'] = ['start_hold']
                 return None
             self.state, self.reason = 'MOVING', 'start_confirmed'
-            delta = (self.smooth-self.origin)
+            delta = motion_delta(self.smooth, self.origin, c.motion_mode)
             self.previous_motion = delta.copy()
             self.path_x = abs(float(delta[0]))
             self.max_y = abs(float(delta[1]))
             self.max_z = abs(float(delta[2]))
             self.peak_progress = max(0., self.direction*float(delta[0]))
         else:
-            current_delta = (self.smooth-self.origin)
+            current_delta = motion_delta(self.smooth, self.origin, c.motion_mode)
             self.path_x += abs(float(current_delta[0]-self.previous_motion[0]))
             self.previous_motion = current_delta.copy()
-        delta = (self.smooth-self.origin)
+        delta = motion_delta(self.smooth, self.origin, c.motion_mode)
         duration = t-self.origin_t
         progress = self.direction*float(delta[0])
         self.max_y = max(self.max_y, abs(float(delta[1])))
@@ -162,6 +197,7 @@ class SwipeRecognizer:
         consistency = abs(float(delta[0]))/max(self.path_x, 1e-9)
         self.metrics.update(dx_mm=float(delta[0]), duration_s=duration, consistency=consistency,
                             max_y_mm=self.max_y, max_z_mm=self.max_z)
+        self.metrics['candidate_quality'] = motion_quality(self.smooth, self.origin)
         checks = {'min_duration': duration >= c.min_duration_s,
                   'min_displacement': progress >= c.min_displacement_mm,
                   'average_speed': progress/duration >= c.min_average_speed_mm_s,
