@@ -70,9 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="draw YOLO OBBs on the preview (debug overlay; disabled by default)")
     parser.add_argument("--json-output", action="store_true", help="emit one JSON diagnostic record per frame")
     parser.add_argument("--gestures", action="store_true",
-                        help="enable registered realtime gesture recognizers (includes mathematical thumbs)")
+                        help="enable registered realtime gesture recognizers (registry is initially empty)")
     parser.add_argument("--swipe", action="store_true",
                         help="enable experimental head-stationary swipe recognition; implies --gestures")
+    parser.add_argument("--swipe-motion-mode", choices=("palm20", "median5"), default=None,
+                        help="override swipe motion estimator; requires --swipe")
     parser.add_argument("--swipe-config", default=None,
                         help="SwipeConfig JSON; requires --swipe (default assumes camera +X is user right)")
     parser.add_argument("--search-interval", type=_positive_int, default=10)
@@ -220,12 +222,15 @@ def run_capture_loop(capture, runtime, *, max_frames=None, preview=False, json_o
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    if args.swipe_config and not args.swipe:
+    if (args.swipe_config or args.swipe_motion_mode) and not args.swipe:
         raise ValueError("swipe configuration options require --swipe")
     swipe_config = None
     if args.swipe:
         from lib.gestures.recognizers.swipe import SwipeConfig
         swipe_config = SwipeConfig.load(args.swipe_config)
+        if args.swipe_motion_mode:
+            from dataclasses import replace
+            swipe_config = replace(swipe_config, motion_mode=args.swipe_motion_mode)
     args.yolo_model = resolve_model_path(args.yolo_model, args.model_choice)
     if not Path(args.calibration).is_file():
         raise FileNotFoundError(args.calibration)
