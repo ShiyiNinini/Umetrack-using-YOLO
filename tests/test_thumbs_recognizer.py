@@ -49,7 +49,9 @@ class SharedThumbTests(unittest.TestCase):
         rec = ThumbsRecognizer()
         self.assertEqual(rec.update(extract_features(hand(p=p), 0.)).phase, "candidate")
         self.assertEqual(rec.update(extract_features(hand(p=p), .12)).phase, "active")
-        self.assertIsNone(rec.update(extract_features(hand(p=fallback_pose(-.54)), .18)))
+        # A brief miss after activation is held for release_seconds (0.3 s), then released.
+        self.assertEqual(rec.update(extract_features(hand(p=fallback_pose(-.54)), .18)).phase, "active")
+        self.assertIsNone(rec.update(extract_features(hand(p=fallback_pose(-.54)), .45)))
         p[0] = p[9]
         self.assertEqual(classify_thumb_pose(p)["raw_label"], "other")
 
@@ -109,8 +111,10 @@ class SharedThumbTests(unittest.TestCase):
         rec.update(extract_features(hand(), .2))
         self.assertEqual(rec.update(extract_features(hand(), .32)).phase, "active")
         self.assertEqual(rec.update(extract_features(hand(p=tilted(.65)), .36)).phase, "active")
-        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.59)), .4)))
-        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.65)), .44)))
+        self.assertEqual(rec.update(extract_features(hand(p=tilted(.59)), .4)).phase, "active")  # grace
+        self.assertEqual(rec.update(extract_features(hand(p=tilted(.65)), .44)).phase, "active")  # retained
+        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.59)), .8)))   # 0.36 s after last match
+        self.assertIsNone(rec.update(extract_features(hand(p=tilted(.65)), .84)))  # fresh hold needs .70
 
     def test_proposal_contract_reset_and_input_immutability(self):
         recognizer = ThumbsRecognizer()
@@ -206,6 +210,49 @@ class SharedThumbTests(unittest.TestCase):
         self.assertEqual(GestureEngine().update(frame(0, 0, hand())).states, ())
         engine = GestureEngine((lambda: ThumbsRecognizer(config=ThumbConfig(hold_seconds=0)),))
         self.assertEqual(engine.update(frame(0, 0, hand())).states[0].gesture, "thumbs_up")
+
+
+def loose(names, up=True):
+    """Thumbs pose with the given fingers straightened."""
+    p, opened = points(up), points(up, opened=True)
+    for name in names:
+        p[list(FINGER_CHAINS[name])] = opened[list(FINGER_CHAINS[name])]
+    return p
+
+
+class RealtimeRelaxationTests(unittest.TestCase):
+    def test_one_loose_finger_is_tolerated(self):
+        from lib.gestures.thumb_math import classify_thumb_pose
+        for name in ("index", "middle", "ring", "pinky"):
+            with self.subTest(name=name):
+                self.assertEqual(classify_thumb_pose(loose([name], up=False))["raw_label"], "thumbs_down")
+                self.assertEqual(classify_thumb_pose(loose([name]))["raw_label"], "thumbs_up")
+
+    def test_two_straight_fingers_and_open_hand_rejected(self):
+        # Up to two loose fingers are tolerated, but two fully straight fingers drop the
+        # mean curl below min_mean_finger_curl, so number-like poses never become thumbs.
+        from lib.gestures.thumb_math import classify_thumb_pose
+        self.assertEqual(classify_thumb_pose(loose(["middle", "pinky"], up=False))["raw_label"], "other")
+        self.assertEqual(classify_thumb_pose(points(up=False, opened=True))["raw_label"], "other")
+
+    def test_offline_baseline_config_unchanged(self):
+        from lib.gestures.thumb_math import REALTIME_THUMB_CONFIG, classify_thumb_pose
+        base = ThumbConfig()
+        self.assertEqual((base.min_finger_curl, base.max_finger_extension, base.max_uncurled_fingers,
+                          base.release_seconds), (0.35, 0.80, 0, 0.0))
+        self.assertEqual(classify_thumb_pose(loose(["pinky"], up=False), config=base)["raw_label"], "other")
+        self.assertEqual(ThumbsRecognizer().config, REALTIME_THUMB_CONFIG)
+
+    def test_open_hand_releases_immediately_despite_grace(self):
+        rec = ThumbsRecognizer()
+        rec.update(extract_features(hand(up=False), 0.))
+        self.assertEqual(rec.update(extract_features(hand(up=False), .15)).phase, "active")
+        self.assertIsNone(rec.update(extract_features(hand(p=points(up=False, opened=True)), .2)))
+
+    def test_new_config_validation(self):
+        for bad in (dict(max_uncurled_fingers=4), dict(min_mean_finger_curl=1.5), dict(release_seconds=-1)):
+            with self.subTest(**bad), self.assertRaises(ValueError):
+                ThumbConfig(**bad)
 
 
 if __name__ == "__main__":

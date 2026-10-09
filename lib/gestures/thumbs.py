@@ -21,6 +21,11 @@ class ThumbConfig:
     min_direction_cosine: float = 0.70
     hold_seconds: float = 0.12
     max_gap_seconds: float = 0.25
+    # Real-time only (lib/gestures/thumb_math.py, recognizers/thumbs.py); these defaults
+    # keep the offline baseline unchanged. See REALTIME_THUMB_CONFIG for live values.
+    max_uncurled_fingers: int = 0        # fingers allowed to fail the curl gate
+    min_mean_finger_curl: float = 0.0    # ...only if the 4 fingers' mean curl reaches this
+    release_seconds: float = 0.0         # keep an active thumbs pose through brief misses
 
     def __post_init__(self):
         for key, value in asdict(self).items():
@@ -37,6 +42,12 @@ class ThumbConfig:
             raise ValueError("Distances and hold_seconds must be nonnegative")
         if self.max_gap_seconds <= 0:
             raise ValueError("max_gap_seconds must be positive")
+        if self.max_uncurled_fingers not in (0, 1, 2, 3):
+            raise ValueError("max_uncurled_fingers must be 0-3")
+        if not 0 <= self.min_mean_finger_curl <= 1:
+            raise ValueError("min_mean_finger_curl must be between 0 and 1")
+        if self.release_seconds < 0:
+            raise ValueError("release_seconds must be nonnegative")
 
 
 def classify_features(features, up_world, config=None):

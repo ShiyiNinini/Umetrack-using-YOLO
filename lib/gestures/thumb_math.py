@@ -5,6 +5,15 @@ import numpy as np
 from lib.landmark_features.geometry import extract_features
 from lib.gestures.thumbs import ThumbConfig, classify_features
 
+# Live T265 values (Oct 2026). Upside down, the tracker sees a fist as looser than it is:
+# the pinky plus one other finger often dipped below the curl gate, which cancelled most
+# thumbs-down frames. The mean-curl floor still rejects open hands and number poses
+# (two straight fingers bring the mean to ~0.25). Thumbs-up shares these finger rules.
+REALTIME_THUMB_CONFIG = ThumbConfig(
+    min_finger_curl=0.28, max_finger_extension=0.85,
+    max_uncurled_fingers=2, min_mean_finger_curl=0.30, release_seconds=0.30)
+FINGERS = ("index", "middle", "ring", "pinky")
+
 
 def relative_down_direction(points):
     """Camera XY-plane angle from MCP->PIP mean toward camera down.
@@ -35,7 +44,7 @@ def relative_down_direction(points):
 
 
 def classify_thumb_pose(points, up_world=(0, -1, 0), config=None, retaining=None):
-    config = config or ThumbConfig()
+    config = config or REALTIME_THUMB_CONFIG
     f = extract_features(points)
     p = np.asarray(points, dtype=float)
     n = (p - p[5]) / f["scalars"]["palm_scale_mm"]
@@ -52,6 +61,12 @@ def classify_thumb_pose(points, up_world=(0, -1, 0), config=None, retaining=None
     baseline = classify_features(f, up_world, config)
     gates = dict(baseline["gates"])
     del gates["thumb_straight"]
+    # Tolerate up to max_uncurled_fingers loose fingers when the fist is curled on average.
+    loose = [name for name in FINGERS if not gates[name + "_curled"]]
+    mean_curl = sum(f["scalars"][name + "_curl"] for name in FINGERS) / len(FINGERS)
+    if loose and len(loose) <= config.max_uncurled_fingers and mean_curl >= config.min_mean_finger_curl:
+        for name in loose:
+            gates[name + "_curled"] = True
     gates["thumb_index_clearance"] = clearance >= 0.35
     q = baseline["direction_cosine"]
     failed = [k for k, ok in gates.items() if not ok]

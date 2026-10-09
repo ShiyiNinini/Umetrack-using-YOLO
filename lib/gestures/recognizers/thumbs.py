@@ -6,7 +6,7 @@ import numpy as np
 from lib.landmark_features.geometry import unit
 from ..schema import GestureProposal, HandFeatures
 from ..thumbs import ThumbConfig
-from ..thumb_math import classify_thumb_pose
+from ..thumb_math import REALTIME_THUMB_CONFIG, classify_thumb_pose
 
 
 class ThumbsRecognizer:
@@ -24,13 +24,14 @@ class ThumbsRecognizer:
         if not isinstance(coordinate_frame, str) or not coordinate_frame.strip():
             raise ValueError("coordinate_frame must be explicit")
         self.coordinate_frame = coordinate_frame
-        self.config = config or ThumbConfig()
+        self.config = config or REALTIME_THUMB_CONFIG
         self.reset()
 
     def reset(self) -> None:
         self._candidate = None
         self._started_at = None
         self._active = False
+        self._last_match = None
 
     def update(self, features: HandFeatures) -> GestureProposal | None:
         if features.coordinate_frame != self.coordinate_frame:
@@ -49,8 +50,16 @@ class ThumbsRecognizer:
             return None
         label = decision["raw_label"]
         if label == "other":
+            # A confirmed pose survives brief misses (release_seconds); never before confirmation,
+            # and never once the hand is clearly open (3+ fingers not curled).
+            open_fingers = sum(not ok for name, ok in decision["gates"].items() if name.endswith("_curled"))
+            if (self._active and open_fingers < 3
+                    and features.timestamp_s - self._last_match <= self.config.release_seconds):
+                return GestureProposal(gesture=self._candidate, kind="static", phase="active",
+                                       score=1.0, started_at_s=self._started_at)
             self.reset()
             return None
+        self._last_match = features.timestamp_s
         if label != self._candidate:
             self._candidate = label
             self._started_at = features.timestamp_s
