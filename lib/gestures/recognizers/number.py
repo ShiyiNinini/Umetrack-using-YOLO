@@ -12,13 +12,23 @@ How it decides:
 2. The thumb is "out" if straight (>= 150 deg) and far from the palm
    (>= 0.80 palm widths); otherwise "in".
 3. Finger pattern -> number:
-     number_1 = index (thumb in)
-     number_2 = index + middle (thumb in)
-     number_3 = index + middle + ring (thumb in)
+     number_1 = index
+     number_2 = index + middle
+     number_3 = index + middle + ring
               or thumb + index + middle (only if allow_thumb_three=True; off by default
               because from the back of the hand a hidden thumb is often misread as out,
               which turned a real "2" into "3")
    Anything else -> None.
+4. The thumb no longer blocks number_1 / number_2 (thumb_blocks_one_two=False).
+   From the back of the hand the tracker reads a tucked thumb as "out" in most
+   frames, which rejected most real 1s and 2s.
+5. number_3 is also accepted when the pinky is only partly curled
+   (curl >= number3_min_pinky_curl) and the thumb is not far out
+   (palm distance < number3_max_thumb_distance). With the ring finger up, the
+   tracker rarely sees the pinky fully curl, so it fell in the ambiguous zone.
+   NumberRecognizer accepts this relaxed 3 only while the palm is nearly still
+   (< number3_relaxed_max_palm_speed_mm_s): a moving open hand looks the same,
+   and swiping triggered false zoom-outs in the AR demo.
 
 Thresholds are set in NumberConfig. They are provisional and should be
 tuned on T265 recordings using tools/number_gestures_test.py.
@@ -55,12 +65,16 @@ class NumberConfig:
     min_thumb_angle_deg: float = 150.0
     min_thumb_palm_distance: float = 0.80
     allow_thumb_three: bool = False  # see module docstring: misread thumb turns "2" into "3"
+    thumb_blocks_one_two: bool = False  # True = old rule: thumb out rejects 1 and 2
+    number3_min_pinky_curl: float = 0.10  # pinky "not straight" for the relaxed number_3
+    number3_max_thumb_distance: float = 1.0  # open hand has the thumb further out (~1.2)
+    number3_relaxed_max_palm_speed_mm_s: float = 150.0  # relaxed 3 only while nearly still
 
     def __post_init__(self):
         for key, value in asdict(self).items():
-            if key == "allow_thumb_three":
+            if key in ("allow_thumb_three", "thumb_blocks_one_two"):
                 if not isinstance(value, bool):
-                    raise ValueError("allow_thumb_three must be True or False")
+                    raise ValueError(f"{key} must be True or False")
                 continue
             if isinstance(value, bool) or not isinstance(value, Real) or not np.isfinite(value):
                 raise ValueError(f"{key} must be a finite number")
@@ -99,6 +113,14 @@ def classify_number(landmarks, config = None):
     out = thumb_is_out(thumb, config)
     result = {"gesture": None, "reason": "", "finger_states": states, "thumb_out": out}
 
+    # Relaxed 3 only where the strict rule fails: a clearly curled pinky keeps the normal path.
+    if (states["index"] == states["middle"] == states["ring"] == EXTENDED
+            and states["pinky"] != CURLED
+            and fingers["pinky"]["curl"] >= config.number3_min_pinky_curl
+            and thumb["thumb_palm_distance"] < config.number3_max_thumb_distance):
+        result.update(gesture="number_3", reason="three_relaxed_pinky")
+        return result
+
     unsure = [name for name in FINGERS if states[name] == AMBIGUOUS]
     if unsure:
         result["reason"] = "ambiguous: " + ", ".join(unsure)
@@ -109,9 +131,10 @@ def classify_number(landmarks, config = None):
         # Checked first: its finger pattern is the same as number_2's.
         if config.allow_thumb_three and pattern == THUMB_OUT_THREE:
             result.update(gesture="number_3", reason="thumb_index_middle")
-        else:
+            return result
+        if config.thumb_blocks_one_two or pattern not in THUMB_IN_TEMPLATES:
             result["reason"] = "thumb_out_no_match"
-        return result
+            return result
     if pattern in THUMB_IN_TEMPLATES:
         result.update(gesture=THUMB_IN_TEMPLATES[pattern], reason="pattern_match")
     else:
@@ -175,6 +198,13 @@ class NumberRecognizer:
             return None
         self.last_decision = decision
         gesture = decision["gesture"]
+        velocity = features.palm_velocity_world_mm_s
+        if (decision["reason"] == "three_relaxed_pinky" and velocity is not None
+                and np.linalg.norm(velocity) > self.config.number3_relaxed_max_palm_speed_mm_s):
+            # A swiping open hand matches the relaxed 3; treat it as a clear non-match.
+            self.reset()
+            self.last_decision = dict(decision, gesture=None, reason="three_relaxed_moving")
+            return None
  
         if gesture is None:
             in_grace = (self._active
@@ -191,3 +221,4 @@ class NumberRecognizer:
         if now - self._started_at >= self.hold_s:
             self._active = True
         return self._proposal()
+    

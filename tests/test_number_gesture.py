@@ -281,13 +281,36 @@ class Step5Rules(unittest.TestCase):
     def test_thumb_index_middle_three(self):
         hand = dict(index=E, middle=E, ring=C, pinky=C, thumb="extended")
         # Off by default: a "2" whose hidden thumb is misread as out must never become "3".
-        self.assertIsNone(number_of(**hand))
+        self.assertEqual(number_of(**hand), "number_2")
         variant = classify_number(synthetic_hand(**hand), NumberConfig(allow_thumb_three=True))
         self.assertEqual(variant["gesture"], "number_3")
 
-    def test_thumb_out_blocks_one_and_two(self):
-        # "L" / gun shape (thumb + index) is not number_1
-        self.assertIsNone(number_of(index=E, middle=C, ring=C, pinky=C, thumb="extended"))
+    def test_thumb_out_does_not_block_one_and_two(self):
+        # From the back of the hand a tucked thumb is usually misread as out, so by default
+        # the thumb is ignored for 1 and 2 ("L" / gun shape therefore also reads as 1).
+        self.assertEqual(number_of(index=E, middle=C, ring=C, pinky=C, thumb="extended"), "number_1")
+        self.assertEqual(number_of(index=E, middle=E, ring=C, pinky=C, thumb="extended"), "number_2")
+
+    def test_old_thumb_rule_still_available(self):
+        old = NumberConfig(thumb_blocks_one_two=True)
+        for hand in (dict(index=E, middle=C, ring=C, pinky=C, thumb="extended"),
+                     dict(index=E, middle=E, ring=C, pinky=C, thumb="extended")):
+            r = classify_number(synthetic_hand(**hand), old)
+            self.assertIsNone(r["gesture"])
+            self.assertEqual(r["reason"], "thumb_out_no_match")
+        with self.assertRaises(ValueError):
+            NumberConfig(thumb_blocks_one_two="no")
+
+    def test_three_with_partly_curled_pinky(self):
+        # With the ring finger up the tracker rarely sees the pinky fully curl.
+        r = classify_number(synthetic_hand(index=E, middle=E, ring=E, pinky="slight", thumb="tucked"))
+        self.assertEqual((r["gesture"], r["reason"]), ("number_3", "three_relaxed_pinky"))
+        # Not when the thumb is far out: that is an open hand, not a 3.
+        self.assertIsNone(number_of(index=E, middle=E, ring=E, pinky="slight", thumb="extended"))
+        # Not when the relaxed rule is switched off.
+        off = NumberConfig(number3_min_pinky_curl=10.0)
+        self.assertIsNone(classify_number(synthetic_hand(index=E, middle=E, ring=E, pinky="slight",
+                                                         thumb="tucked"), off)["gesture"])
 
     def test_other_poses_give_none(self):
         self.assertIsNone(number_of(index=C, middle=C, ring=C, pinky=C, thumb="tucked"))   # fist
@@ -324,13 +347,14 @@ POSES = {
     "one": dict(index=E, middle=C, ring=C, pinky=C, thumb="tucked"),
     "two": dict(index=E, middle=E, ring=C, pinky=C, thumb="tucked"),
     "three": dict(index=E, middle=E, ring=E, pinky=C, thumb="tucked"),
+    "relaxed_three": dict(index=E, middle=E, ring=E, pinky="slight", thumb="tucked"),
     "fist": dict(index=C, middle=C, ring=C, pinky=C, thumb="tucked"),
     "wobbly_two": dict(index=E, middle="slight", ring=C, pinky=C, thumb="tucked"),
 }
 
 
-def hand_sample(pose, hand_id=0, segment=0):
-    points = synthetic_hand(**POSES[pose]) + [0, 0, 500]   # 50 cm in front of camera
+def hand_sample(pose, hand_id=0, segment=0, offset_x=0.0):
+    points = synthetic_hand(**POSES[pose]) + [offset_x, 0, 500]   # 50 cm in front of camera
     return HandSample(hand_id, "left" if hand_id == 0 else "right", segment, True, points)
 
 
@@ -444,6 +468,31 @@ class Step7Registry(unittest.TestCase):
         for frame_id, t in enumerate((0.0, 0.1, 0.2), start=1):
             result = engine.update(TrackingFrame(frame_id, t, (hand_sample("three"),)))
         self.assertEqual([s.gesture for s in result.states], ["number_3"])
+
+
+class RelaxedThreeMotionGate(unittest.TestCase):
+    """The relaxed-pinky 3 must not fire on a moving open hand (swipes zoomed out)."""
+
+    def run_pose(self, pose, speed_mm_s):
+        engine, states = GestureEngine((NumberRecognizer,)), {}
+        for i in range(12):
+            t = i * 0.05
+            sample = hand_sample(pose, offset_x=speed_mm_s * t)
+            states = {s.hand_id: s.gesture for s in engine.update(TrackingFrame(i + 1, t, (sample,))).states}
+        return states
+
+    def test_relaxed_three_when_still(self):
+        self.assertEqual(self.run_pose("relaxed_three", 0), {0: "number_3"})
+
+    def test_relaxed_three_ignored_while_moving(self):
+        self.assertEqual(self.run_pose("relaxed_three", 400), {})
+
+    def test_clear_three_still_works_while_moving(self):
+        self.assertEqual(self.run_pose("three", 400), {0: "number_3"})
+
+    def test_speed_limit_is_configurable(self):
+        with self.assertRaises(ValueError):
+            NumberConfig(number3_relaxed_max_palm_speed_mm_s=float("nan"))
 
 
 if __name__ == "__main__":
