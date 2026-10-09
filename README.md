@@ -344,17 +344,23 @@ files, review the official [PyTorch security guidance](https://github.com/pytorc
 ## Experimental first-person swipe recognition
 
 `--swipe` enables a per-hand `WAIT_STABLE -> READY -> MOVING -> COOLDOWN`
-recognizer and implies `--gestures`. It uses UmeTrack palm landmark 20 in mm,
-actual capture-clock time in live mode, time-aware smoothing, displacement,
-speed, direction consistency, and vertical/depth excursion limits. Tracking
-loss, segment changes, long gaps and large position jumps reset history.
+recognizer and implies `--gestures`. Hand motion is the coordinate-wise median
+of the displacements of UmeTrack landmarks 5, 20, 8, 17 and 11 in mm
+(`motion_mode: "median5"`, from branch `shiyi_gesture_5`). On the same cued
+T265 recordings it detected more swipes than the single-landmark baseline,
+which remains available as `motion_mode: "palm20"` in the config. The
+recognizer uses actual capture-clock time in live mode, time-aware smoothing,
+displacement, speed, direction consistency, and vertical/depth excursion
+limits. Tracking dropouts of up to `dropout_bridge_s` (0.3 s) are bridged;
+longer tracking loss, long gaps and large position jumps reset history.
 After cooldown the hand must stabilize before another action can trigger.
-A fast return immediately after a swipe is suppressed; a return after a long
-pause may be indistinguishable from an intentional opposite swipe.
+An opposite swipe within `return_suppression_s` (3 s) of a swipe is treated as
+the hand returning and ignored, so a deliberate swipe back needs a short pause.
 
-The head is assumed stationary. Defaults assume native camera +X points to
-the wearer's right and -Y points up. This is an unverified installation
-assumption, independent of hand identity or preview mirroring. Set
+The head is assumed stationary. The provided config uses
+`right_axis_camera: [-1, 0, 0]` and `up_axis_camera: [0, -1, 0]`, which matches
+our front-facing T265 (the code defaults assume +X is the wearer's right). This
+mapping is independent of hand identity or preview mirroring. Set
 `right_axis_camera` and `up_axis_camera` in `configs/swipe_experimental.json`
 to orthogonal unit vectors for the actual mounting. For a reversed horizontal
 axis use `[-1, 0, 0]` as `right_axis_camera`. Mapping occurs once inside the
@@ -377,10 +383,34 @@ Use a fresh output name: shell `>` overwrites existing files. Completed events
 appear in `gestures.events`; capture-clock time is `gestures.timestamp_s`.
 The rule score is not a calibrated probability. The command does not record
 video. Enabling `--gestures` alone retains the existing registry behavior;
-swipe must be explicitly enabled. Thresholds are experimental defaults, not
-fitted or validated against labeled T265 swipes.
+swipe must be explicitly enabled. Thresholds were tuned on cued T265 swipe
+sessions: about 70% of cued right-hand swipes were detected live. Left-hand
+swipes are unreliable, because the detector often classifies an open left hand
+as a right hand from the front, which makes its landmarks jitter.
 
-Offline replay of diagnostic JSONL uses the same recognizer:
+### Swipe settings
+
+All values live in `configs/swipe_experimental.json`. Swipe runs in its own
+engine (`SwipeAwareEngine` in `lib/gestures/registry.py`), so the bridging and
+return suppression below never affect thumbs, number or click gestures.
+
+| Setting | Value | Purpose |
+|---|---|---|
+| `motion_mode` | `median5` | Five-landmark median motion (`palm20` = landmark 20 only) |
+| `right_axis_camera` | `[-1, 0, 0]` | Front-facing camera: camera +X is the user's left |
+| `start_speed_mm_s` | 110 | Speed that starts a swipe |
+| `min_average_speed_mm_s` | 80 | Accept slower swipes |
+| `min_displacement_mm` | 55 | Minimum sideways travel |
+| `max_duration_s` | 1.2 | Slower swipes still count |
+| `max_vertical_ratio`, `max_depth_ratio` | 1.0, 1.5 | Allow curved swipes |
+| `max_gap_s` | 0.6 | YOLO frames on CPU can take about 0.3 s |
+| `dropout_bridge_s` | 0.3 | Short tracking dropouts do not reset a swipe |
+| `return_suppression_s` | 3.0 | Ignore the opposite swipe when the hand returns |
+
+Setting `dropout_bridge_s` or `return_suppression_s` to 0 switches that fix off.
+
+Offline replay of diagnostic JSONL uses the same recognizer and dropout
+bridging, but not the return suppression of the live swipe engine:
 
 ```bash
 conda run --no-capture-output -n umetrack \
@@ -407,3 +437,51 @@ be reported as measured latency or ground truth. Unsignaled tracker identity
 switches can still cause false events; a rule-based recognizer cannot repair
 those identities. No recognition accuracy is available without independent
 labels. Reset/validation and motion unit tests use synthetic trajectories.
+
+### Switch palm-only versus five-point motion
+
+The default `motion_mode` is `median5`, so `--swipe` enables the five-point
+estimator. The landmark-20 baseline remains selectable for comparison as
+`palm20`, either in `configs/swipe_experimental.json` or on the command line:
+
+- Live: `--swipe --swipe-motion-mode palm20` or
+  `--swipe --swipe-motion-mode median5`.
+- Replay: `--motion-mode palm20` or `--motion-mode median5`.
+
+`median5` uses IDs **5, 20, 8, 17, 11**. Each point is mapped to user axes and
+smoothed with the same time-aware EMA. For velocity, take each point's displacement
+from its corresponding point at the velocity-window start, then take the
+coordinate-wise median. Candidate displacement similarly uses a fixed candidate
+start frame. This is not a median of absolute point positions and not an
+accumulation of frame-to-frame medians. All thresholds and state transitions are
+shared. The step-jump check uses the selected motion estimate. Both modes record
+five-point quality diagnostics, but these do not introduce additional rejection
+conditions. The hand's own index-to-pinky axis never defines swipe left/right.
+
+Run both modes on identical data and configuration with one command:
+
+```bash
+conda run --no-capture-output -n umetrack \
+  python tools/compare_swipe_modes.py \
+  --input /absolute/path/to/swipe_tracking_003.jsonl \
+  --config configs/swipe_experimental.json \
+  --assume-fps 15 \
+  --output-dir /absolute/path/to/new_ab_comparison
+```
+
+As above, omit `--assume-fps` when measured timestamps exist. The output folder
+must be new. Each mode has separate frame results, events, and a summary;
+`comparison.json` records exact-frame differences and condition/state counts.
+A shifted trigger may represent the same action, so exact-frame differences
+are not counts of added/lost gestures. Condition counts are hand-frames, not
+rejected action counts. More events alone do not establish improvement.
+
+`frame_results.jsonl` includes `blocked_by` (unsatisfied conditions),
+`window_quality` and, during candidates, `candidate_quality`. Quality records
+contain the five displacements in the order above, median displacement,
+median/max displacement residual in mm, and index-to-pinky axis angle change.
+This angle is a partial orientation diagnostic, not full wrist rotation or head
+motion. Tracking dropouts of up to `dropout_bridge_s` are skipped, not
+interpolated; longer tracking loss resets the state through the existing
+engine. Correlated model errors and unsignaled identity changes remain
+limitations of both methods.
