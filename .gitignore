@@ -1,3 +1,8 @@
 **/__pycache__
 tmp
 .worktrees/
+
+# Local Quest gesture data and Python environments
+.venv/
+records/
+meta_gesture/**/__pycache__/

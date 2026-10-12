@@ -1,0 +1,147 @@
+{
+  "source_repository_head": "b5f0cc7652bce705c5324484dd468371ff46032a",
+  "branch_base": "2ec83c52b83ae0e672cd6924d8c4e13bff8dd04b",
+  "live_profile": "baseline 0.20 s + separate relay 0.10 s",
+  "sources": [
+    {
+      "source": "runtime/engine",
+      "target": "meta_gesture/core/engine.py",
+      "sha256_original": "8a089e9201a9bccf3a6357ca961f7e48c8af5b30d155264bc736085805b433e6",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "runtime/features",
+      "target": "meta_gesture/core/features.py",
+      "sha256_original": "b44b686fc59fef36cb97b4c663760e6e8ef454a2466b7b2dcaf09289f97f2ec6",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "runtime/schema",
+      "target": "meta_gesture/core/schema.py",
+      "sha256_original": "dca5bcc30cda2d2444409ee0b9c1b84254a21eedb71e264bc37cf8ddef6df9a0",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "runtime/coordinates",
+      "target": "meta_gesture/core/coordinates.py",
+      "sha256_original": "7075519a120832be65f429791c2dbcd57ae3ce0f579c9add166fe3510868a38a",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "runtime/wrist_swing",
+      "target": "meta_gesture/wrist_swing.py",
+      "sha256_original": "ca09352ac3716647dcfaab9fe24456935d2b23b68cf14b80957861a2f8ef1ec6",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/calibrated_meta_swipe",
+      "target": "meta_gesture/calibrated_meta_swipe.py",
+      "sha256_original": "e2387dd8e38211f5321022e45632ec6eeff09993337c7d1df6038d39ff78761d",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/meta_single_click",
+      "target": "meta_gesture/meta_single_click.py",
+      "sha256_original": "e78bf81155e67cd029aaf9c68bdf01808014b9118f7eb2eb804ede1319bbea4f",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/meta_number",
+      "target": "meta_gesture/meta_number.py",
+      "sha256_original": "3b9d85fc9daf35556789e9acddfd17feb68764b3f73cfca27078a0df3da1351c",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/meta_thumbs",
+      "target": "meta_gesture/meta_thumbs.py",
+      "sha256_original": "5ee5b2f39bd50587576712e23c224615e40fe27b330cee846d08f9ec2adb5020",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/thumb_math.py",
+      "target": "meta_gesture/team_rules/thumb_math.py",
+      "sha256_original": "2408f9aa7996258058aee4e5e2b06dacc2974dbc3f77c0cad44125595dbe9d62",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/__init__.py",
+      "target": "meta_gesture/team_rules/__init__.py",
+      "sha256_original": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/thumbs.py",
+      "target": "meta_gesture/team_rules/thumbs.py",
+      "sha256_original": "5694e02fda717c2dc4bbe556a33a293380218c5530806f40d3d4f940ce158992",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/landmark_features/vector.py",
+      "target": "meta_gesture/team_rules/landmark_features/vector.py",
+      "sha256_original": "f96caa30383fa87c447e3b6da02b04524ea020c2fbf99ae43acf2d34ed00891d",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/landmark_features/__init__.py",
+      "target": "meta_gesture/team_rules/landmark_features/__init__.py",
+      "sha256_original": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/landmark_features/geometry.py",
+      "target": "meta_gesture/team_rules/landmark_features/geometry.py",
+      "sha256_original": "a555320a3a8177554668fcca054b4ef85c6611df2384c0c9904323bea7b15403",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/recognizers/number.py",
+      "target": "meta_gesture/team_rules/recognizers/number.py",
+      "sha256_original": "83653aca38dd91d26146adacafa6b9a03a58373644d9911a19d6468b04fdb6cd",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/recognizers/single_click.py",
+      "target": "meta_gesture/team_rules/recognizers/single_click.py",
+      "sha256_original": "2183fdc4a2f205a2d18601c843c18ba3a3ebee0ab9a18f680d1b94f26ab468aa",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/recognizers/__init__.py",
+      "target": "meta_gesture/team_rules/recognizers/__init__.py",
+      "sha256_original": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/recognizers/finger_geometry.py",
+      "target": "meta_gesture/team_rules/recognizers/finger_geometry.py",
+      "sha256_original": "8089cc62b4ced73c2e31f5bd3b6774a1acca01fe362a83d6739324420ac852be",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step10/team_rules/recognizers/thumbs.py",
+      "target": "meta_gesture/team_rules/recognizers/thumbs.py",
+      "sha256_original": "01b798fd0ff86c6bbe8fb9687f4634531cc24a8ed2288add97ec296cc9453b2f",
+      "source_cache_semantics_match": true
+    },
+    {
+      "source": "quest-step6/quest_recording_adapter",
+      "target": "meta_gesture/adapter.py",
+      "sha256_original": "b7301d1786fe3de1f6e9114e5de5ce03bc8cb941b13fc280af6f96a6a645604d",
+      "source_cache_semantics_match": true
+    }
+  ],
+  "unity_sources": [
+    {
+      "target": "unity/Runtime/MetaToUmeTrackAdapter.cs",
+      "sha256": "4b8723817201800823722b99062cf3b66b1659d6cad03ada38800819c08650c4"
+    },
+    {
+      "target": "unity/Runtime/QuestHandTcpBridge.cs",
+      "sha256": "d9f517d53f97ccb0f116f867fdd62d04b8990ad252bea410e4e4411e5f5fc561"
+    },
+    {
+      "target": "unity/Runtime/QuestXRHandReader.cs",
+      "sha256": "45f28023fbd4b7937365870144c44fb5b5aa2865e670d75e225587565824a043"
+    }
+  ]
+}

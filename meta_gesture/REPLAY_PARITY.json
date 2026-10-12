@@ -1,0 +1,10 @@
+{
+  "real_record_replay_frames": 5000,
+  "valid_frames": 4992,
+  "swipe_events": {
+    "swipe_left": 16,
+    "swipe_right": 12
+  },
+  "comparison": "Per-frame events, state, reason and metrics identical to original cached relay profile. No labelled accuracy inferred.",
+  "raw_records_uploaded": false
+}

@@ -340,3 +340,7 @@ The bundled YOLO model has separate AGPL terms in
 [`models/LICENSE-AGPL-3.0.txt`](models/LICENSE-AGPL-3.0.txt) and its
 [model README](models/README.md). Before loading untrusted PyTorch model
 files, review the official [PyTorch security guidance](https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models).
+
+## Meta Quest gesture runtime
+
+The `meta_gesture` branch includes the current Quest Gallery hand-recognition service, its 0.10-second swipe-return relay, regression tests, and Unity tracking/TCP source scripts. See [Meta Quest runtime setup](meta_gesture/README.md) and [Unity sender integration](unity/README.md).
