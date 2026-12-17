@@ -2,9 +2,9 @@
 
 This directory contains the project-trained YOLO OBB artifacts:
 
-- `pipeline0.pt` — source: `/Users/nishiyi/Documents/Pipeline/pipeline0.pt`
+- `pipeline0.pt`
 - SHA-256: `e97f3b40d33793f32eedfddd7c1dc4eb3a129dd15fa16c1860863324381ba371`
-- `pipeline1.pt` — source: `/Users/nishiyi/Documents/Pipeline/pipeline1.pt`
+- `pipeline1.pt`
 - SHA-256: `b69771e3b9ea6fdd393529658eb3f6080971701e9f3caea5395519af9dad5b70`
 - `pipeline2.pt` — 5,984,668 bytes
 - SHA-256: `c727234d0be3f1399569e4f9d7e5d9642175d3d55d463c1fe06a2ed0c6d47943`
@@ -23,26 +23,8 @@ The repository owner confirmed authorization to publish these exact artifacts in
 
 ## Loading and runtime selection
 
-PyTorch `.pt` files use pickle and may execute code when loaded. Only load this trusted checksum/source; do not load untrusted replacement weights.
+The default detector is `pipeline2`. Use `--model-choice` with `pipeline0`, `pipeline1`, `pipeline2` or `best_v4` in either entry point.
 
-Runtime and replay default to this model path:
+For an explicit checkpoint path, use `--yolo-model PATH` in realtime or `--model PATH` in replay. The repository also contains `fine2.pt` (SHA-256 `72a5c4f2070e35da216a63dce3ecb6f4fc3fbcf6033237f9c9b447513cbe1566`). It has no named selector or benchmark results in this release.
 
-```bash
---yolo-model models/pipeline2.pt
-```
-
-For replay, use:
-
-```bash
---model models/pipeline2.pt
-
-Switch the bundled profile without changing paths:
-
-```bash
---model-choice pipeline0
-```
-
-Use `--model-choice best_v4` to select the previous v4 model.
-```
-
-This deliberate path selection requires no code or default change.
+Only load trusted checkpoint files. PyTorch `.pt` files can contain executable pickle data.
